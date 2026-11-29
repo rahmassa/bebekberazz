@@ -759,7 +759,7 @@ def show_map(dfv, label, fmt=",.0f", scale=PRICE_SCALE, midpoint=None, highlight
     with c1:
         pilih = st.selectbox("Gaya warna peta:", ["🌈 Gradasi", "🎯 Kategori"], key=f"{sk}_map_style")
     with c2:
-        three_d = st.toggle("Mode 3D", value=False, key=f"{sk}_map_3d")
+        three_d = True
     with c3:
         names = st.toggle("Nama provinsi", value=False, key=f"{sk}_map_names")
     style = "kategori" if pilih.startswith("🎯") else "gradasi"
