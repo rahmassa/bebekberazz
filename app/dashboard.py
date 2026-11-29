@@ -9,6 +9,10 @@ import glob
 import json
 import base64
 import urllib.request
+import logging
+import hashlib
+import html
+import math
 
 try:
     import pydeck as pdk
@@ -32,6 +36,8 @@ COLOR_PALETTE = ['#F6C445', '#4299E1', '#F56565', '#48BB78', '#9F7AEA', '#ED8936
 BPS_URL = "https://www.bps.go.id/id/statistics-table/2/Mjk1IzI=/rata-rata-harga-beras-di-tingkat-perdagangan-besar--grosir--indonesia.html"
 PIHPS_URL = "https://www.bi.go.id/hargapangan/TabelHarga/ProdusenDaerah"
 SP2KP_URL = "https://sp2kp.kemendag.go.id/statistik/area"
+BDSP_URL = "https://bdsp2.pertanian.go.id/bdsp/id/bulanan"
+LOGGER = logging.getLogger(__name__)
 
 # ---- Pengaturan kartu sidebar (silakan diubah) ------------------------------
 TEAM_NAME = "by calon pahlawan"
@@ -60,7 +66,7 @@ MAX_ELEV = 450000                                   # tinggi balok 3D maksimum (
 st.markdown("""
 <style>
     .stApp { background-color: #0E1117; }
-    .block-container { padding-top: 3.5rem; max-width: 1300px; }
+    .block-container { padding-top: 3.5rem; max-width: 1450px; padding-left: 2rem; padding-right: 2rem; }
     .main-title { font-size: 2.2rem; font-weight: 800; color: #F6C445; margin-bottom: 0; line-height: 1.3; }
     .sub-title { font-size: 0.95rem; color: #A0AAB8; margin-bottom: 20px; }
 
@@ -69,16 +75,17 @@ st.markdown("""
         border: 1px solid #2D3748;
         border-left: 4px solid #F6C445;
         border-radius: 12px;
-        padding: 16px 20px;
+        padding: 14px 12px;
         box-shadow: 0 4px 10px rgba(0,0,0,.35);
-        height: 100%;
-        min-height: 118px;
+        box-sizing: border-box;
+        height: 174px;
+        display: flex; flex-direction: column; justify-content: space-between;
     }
-    .metric-label { font-size: .75rem; color: #A0AAB8; font-weight: 600;
+    .metric-label { font-size: .68rem; color: #A0AAB8; font-weight: 600;
                     text-transform: uppercase; letter-spacing: .05em; }
-    .metric-value { font-size: 1.7rem; font-weight: 700; color: #FFF; margin-top: 4px; }
-    .metric-value.small { font-size: 1.15rem; line-height: 1.5; padding: 4px 0; }
-    .metric-sub   { font-size: .8rem; margin-top: 2px; }
+    .metric-value { font-size: clamp(1rem, 1.75vw, 1.55rem); font-weight: 700; color: #FFF; margin-top: 4px; line-height: 1.25; overflow-wrap: normal; }
+    .metric-value.small { font-size: clamp(.88rem, 1.35vw, 1.12rem); line-height: 1.3; padding: 2px 0; overflow-wrap: anywhere; }
+    .metric-sub   { font-size: .73rem; margin-top: 3px; line-height: 1.35; overflow-wrap: anywhere; }
     .up   { color: #FC8181; }
     .down { color: #68D391; }
     .flat { color: #A0AAB8; }
@@ -159,7 +166,15 @@ st.markdown("""
     .side-card .name { font-size: 1.15rem; font-weight: 800; line-height: 1.2; }
     .side-card .desc { font-size: .78rem; margin: 10px 0 10px 0; line-height: 1.35; font-weight: 500; }
     .side-card .hint { font-size: .66rem; font-weight: 600; opacity: .75; margin-bottom: 6px; }
-    .side-card .pills { display: flex; gap: 6px; }
+    .side-card .pills { display: grid; grid-template-columns: 1fr; gap: 5px; }
+    .side-card a.source-link { display:flex; justify-content:space-between; gap:6px;
+        color:#2B1D00 !important; font-size:.78rem; text-decoration:none !important;
+        padding:6px 8px; background:rgba(255,255,255,.65); border-radius:7px; }
+    .side-card a.source-link:hover { background:white; }
+    .side-card a.source-link span { text-align:right; }
+    @media(max-width: 760px) { .metric-card {height:auto; min-height:125px;}
+       .block-container {padding-left:1rem;padding-right:1rem;} }
+
     .side-card a.pill {
         flex: 1; background: #FFFFFF; color: #2B1D00 !important;
         border-radius: 999px; text-align: center; padding: 8px 2px;
@@ -208,7 +223,7 @@ def style_fig(fig, height=400, legend_bottom=True):
         font=dict(color="#E2E8F0"),
         margin=dict(l=10, r=10, t=50, b=10),
         hovermode="x unified",
-        title=dict(x=0, font=dict(size=16)),
+        title=dict(x=0, font=dict(size=16)), separators=",.",
     )
     if legend_bottom:
         fig.update_layout(legend=dict(orientation="h", y=-0.2, x=0, title=None))
@@ -217,22 +232,35 @@ def style_fig(fig, height=400, legend_bottom=True):
     return fig
 
 
+def fmt_number(x, decimals=0):
+    if pd.isna(x):
+        return "—"
+    return f"{x:,.{decimals}f}".translate(str.maketrans({",": ".", ".": ","}))
+
+
 def rp(x):
-    return f"Rp {x:,.0f}"
+    if pd.isna(x):
+        return "—"
+    return ("−" if x < 0 else "") + "Rp" + fmt_number(abs(x))
 
 
-def kpi(label, value, delta=None, note="", small=False):
-    if delta is None:
+def kpi(label, value, delta=None, note="", small=False, delta_kind="harga"):
+    note = html.escape(str(note))
+    if delta is None or pd.isna(delta):
         sub = f'<span class="flat">{note}</span>'
     else:
         cls = "up" if delta > 0.05 else "down" if delta < -0.05 else "flat"
+        if delta_kind != "harga":
+            cls = "flat"
         arrow = "▲" if delta > 0.05 else "▼" if delta < -0.05 else "■"
-        sub = f'<span class="{cls}">{arrow} {abs(delta):.1f}% vs bulan lalu</span>'
+        sub = f'<span class="{cls}">{arrow} {fmt_number(abs(delta), 1)}% vs bulan lalu</span>'
+        if note:
+            sub += f'<br><span class="flat">{note}</span>'
     size_cls = "metric-value small" if small else "metric-value"
     st.markdown(f"""
         <div class="metric-card">
-            <div class="metric-label">{label}</div>
-            <div class="{size_cls}">{value}</div>
+            <div class="metric-label">{html.escape(str(label))}</div>
+            <div class="{size_cls}">{html.escape(str(value))}</div>
             <div class="metric-sub">{sub}</div>
         </div>""", unsafe_allow_html=True)
 
@@ -274,14 +302,132 @@ def month_map(df):
     return df.drop_duplicates('periode').set_index('periode_label')['periode'].to_dict()
 
 
-def style_period_fig(fig, height=500, legend_bottom=True):
+MONTH_SHORT = dict(enumerate(["Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des"], 1))
+
+
+def period_label(period):
+    t = pd.Timestamp(period)
+    return f"{MONTH_NAMES[t.month]} {t.year}"
+
+
+def short_period(period):
+    t = pd.Timestamp(period)
+    return f"{MONTH_SHORT[t.month]} {t.year}"
+
+
+def style_period_fig(fig, periods, height=445, legend_bottom=True):
+    """Batas dan tick mengikuti periode observasi; tidak menambah bulan fiktif."""
     fig = style_fig(fig, height, legend_bottom)
-    fig.update_xaxes(type='date', dtick='M1', tickformat='%b %Y',
-                     tickangle=-45, tickfont=dict(size=10), hoverformat='%B %Y')
-    fig.update_layout(xaxis_title='Periode', margin=dict(l=10, r=10, t=50, b=110))
+    dates = pd.DatetimeIndex(pd.to_datetime(pd.Series(list(periods)).dropna())).unique().sort_values()
+    if len(dates):
+        first, last = dates[0], dates[-1]
+        timeline = pd.date_range(first, last, freq="MS")
+        stride = max(1, math.ceil((len(timeline)-1)/6)) if len(timeline)>12 else 1
+        ticks = list(timeline[::stride])
+        if ticks[-1] != last:
+            # Hindari dua label yang terlalu berdekatan di ujung grafik.
+            if len(ticks)>1 and (last-ticks[-1]).days < stride*15:
+                ticks[-1] = last
+            else:
+                ticks.append(last)
+        # Margin kecil untuk marker; hanya bulan dalam rentang data diberi label.
+        pad = pd.Timedelta(days=16 if first == last else 3)
+        fig.update_xaxes(type="date", range=[first-pad, last+pad], tickmode="array",
+                         tickvals=ticks, ticktext=[short_period(t) for t in ticks],
+                         tickangle=-35 if len(ticks)>8 else 0, tickfont=dict(size=10),
+                         hoverformat="%m/%Y")
+    fig.update_layout(xaxis_title="Periode", margin=dict(l=10,r=15,t=50,b=85))
     if legend_bottom:
-        fig.update_layout(legend=dict(orientation='h', y=-0.35, x=0, title=None))
+        fig.update_layout(legend=dict(orientation="h", y=-0.25,x=0,title=None))
     return fig
+
+
+RICE_COLORS = {
+    "beras kualitas bawah i": "#F56565", "beras kualitas bawah ii": "#ED8936",
+    "beras kualitas medium i": "#F6C445", "beras kualitas medium ii": "#9F7AEA",
+    "beras kualitas super i": "#4299E1", "beras kualitas super ii": "#48BB78",
+    "beras medium": "#F6C445", "beras premium": "#F56565", "beras sphp bulog": "#4299E1",
+}
+
+
+def stable_color(name):
+    key = str(name).strip().casefold()
+    return RICE_COLORS.get(key, COLOR_PALETTE[int(hashlib.sha256(key.encode()).hexdigest(),16) % len(COLOR_PALETTE)])
+
+
+def clean_data(df, value):
+    """Harga/produksi kosong tetap kosong, bukan nol. Satu periode kalender."""
+    d = df.copy()
+    d[value] = pd.to_numeric(d[value], errors="coerce").replace([float("inf"), -float("inf")], float("nan"))
+    d["tahun"] = pd.to_numeric(d["tahun"], errors="coerce")
+    d["bulan_num"] = pd.to_numeric(d["bulan_num"], errors="coerce")
+    d = d[d["bulan_num"].between(1,12) & d["tahun"].between(1900,2200)]
+    d = d.dropna(subset=[value, "tahun", "bulan_num"])
+    d = d[(d["tahun"] % 1 == 0) & (d["bulan_num"] % 1 == 0)]
+    d = d.astype({"tahun":int, "bulan_num":int})
+    if value in ("harga", "avg_harga"):
+        d = d[d[value] > 0]
+    elif value == "produksi_ton":
+        d = d[d[value] >= 0]
+    return with_period(d)
+
+
+def optional_data(query, value):
+    try:
+        return clean_data(load_data(query), value)
+    except Exception:
+        LOGGER.exception("Gagal membaca sumber: %s", query)
+        return pd.DataFrame()
+
+
+def monthly_series(d, value):
+    return d.groupby("periode", as_index=False)[value].mean().sort_values("periode")
+
+
+def national_retail(d):
+    # Satu bobot per provinsi, setelah merata-ratakan jenis yang tersedia.
+    return monthly_series(d.groupby(["periode", "provinsi"], as_index=False)["avg_harga"].mean(), "avg_harga")
+
+
+def plot_series(fig, d, value, name, color, dash=None, axis=None):
+    """Bulan hilang di tengah seri menjadi NaN, sehingga garis tidak menyambung."""
+    ds = monthly_series(d, value)
+    if ds.empty:
+        return
+    dates = pd.date_range(ds["periode"].min(), ds["periode"].max(), freq="MS")
+    series = ds.set_index("periode")[value].reindex(dates)
+    fig.add_trace(go.Scatter(x=dates, y=series, name=str(name), mode="lines+markers",
+                             line=dict(color=color, width=2.5, dash=dash),
+                             yaxis=axis, connectgaps=False, cliponaxis=False,
+                             customdata=[period_label(t) for t in dates],
+                             hovertemplate="%{customdata}<br>%{y:,.0f}<extra>%{fullData.name}</extra>"))
+
+
+def grouped_lines(d, value, group, title, colors=None):
+    fig = go.Figure()
+    for name, part in d.groupby(group, sort=True):
+        plot_series(fig, part, value, name, colors.get(name, stable_color(name)) if colors else stable_color(name))
+    fig.update_layout(title=title, yaxis_title="Harga (Rp/kg)")
+    return fig
+
+
+def select_year(d, label, key):
+    years = sorted(d["tahun"].unique().tolist())
+    choice = st.selectbox(label, ["Semua tahun"] + years, key=key, format_func=str)
+    return d if choice == "Semua tahun" else d[d["tahun"] == choice].copy()
+
+
+def period_caption(d):
+    dates = sorted(d["periode"].dropna().unique())
+    if dates:
+        return f"{period_label(dates[0])} – {period_label(dates[-1])} · {len(dates)} bulan terdata"
+    return "Data tidak tersedia"
+
+
+def csv_table(tbl, filename, key):
+    st.dataframe(tbl, use_container_width=True)
+    st.download_button("⬇️ Unduh CSV", tbl.to_csv().encode("utf-8-sig"), file_name=filename,
+                       mime="text/csv", key=key)
 
 
 def source_footer():
@@ -293,6 +439,7 @@ def source_footer():
             <a class="src-chip" href="{BPS_URL}" target="_blank" rel="noopener">🏭 BPS · Grosir ↗</a>
             <a class="src-chip" href="{PIHPS_URL}" target="_blank" rel="noopener">🏬 PIHPS · Provinsi ↗</a>
             <a class="src-chip" href="{SP2KP_URL}" target="_blank" rel="noopener">🛒 SP2KP · Pasar ↗</a>
+            <a class="src-chip" href="{BDSP_URL}" target="_blank" rel="noopener">🌾 BDSP · Produksi ↗</a>
         </div>""", unsafe_allow_html=True)
 
 
@@ -513,12 +660,10 @@ def make_deck(dfv, label, fmt, midpoint, highlight, height, style, three_d, show
             fill = rgb + [235]
             th = abs(v) / mabs if is_change else ((v - lo) / (hi - lo) if hi > lo else 0.5)
             elev = (0.12 + 0.88 * th) * MAX_ELEV if three_d else 0
-            vtxt = f"{v:+.2f}%" if is_change else f"Rp {v:,.0f}/kg"
+            vtxt = (("+" if v > 0 else "") + fmt_number(v, 2) + "%") if is_change else f"{rp(v)}/kg"
             rk = f"{rank_of[k]} dari {total}"
 
         is_hl = (hk is not None and k == hk)
-        if is_hl and three_d:
-            elev *= 1.15
 
         feats.append({
             "type": "Feature",
@@ -559,7 +704,7 @@ def make_deck(dfv, label, fmt, midpoint, highlight, height, style, three_d, show
             parameters={"depthTest": False},
         ))
 
-    view = pdk.ViewState(latitude=-2.3, longitude=118.0, zoom=3.3,
+    view = pdk.ViewState(latitude=-2.3, longitude=118.0, zoom=3.0,
                          pitch=55 if three_d else 0, bearing=-8 if three_d else 0)
     tooltip = {
         "html": "<div style='font-family:sans-serif'><b style='font-size:14px'>{name}</b>"
@@ -578,8 +723,8 @@ def make_deck(dfv, label, fmt, midpoint, highlight, height, style, three_d, show
                  f'<span class="chip"><span class="dot" style="background:#2D3748"></span>Tidak ada data</span></div>'
     else:
         stops = CHANGE_STOPS if is_change else PRICE_STOPS
-        lo_t = f"{lo:+.2f}%" if is_change else f"{lo:,.0f}"
-        hi_t = f"{hi:+.2f}%" if is_change else f"{hi:,.0f}"
+        lo_t = f"{-mabs:+.2f}%" if is_change else fmt_number(lo)
+        hi_t = f"{mabs:+.2f}%" if is_change else fmt_number(hi)
         legend = (f'<div class="legend"><b>{label}</b> <span>{lo_t}</span>'
                   f'<div class="bar" style="background:linear-gradient(90deg,{",".join(stops)})"></div>'
                   f'<span>{hi_t}</span>'
@@ -610,19 +755,17 @@ def fallback_map(dfv, label, fmt, scale, midpoint, highlight, height):
 def show_map(dfv, label, fmt=",.0f", scale=PRICE_SCALE, midpoint=None, highlight=None, height=520):
     sk = "prov" if highlight else "home"          # supaya key widget tidak bentrok
 
-    c1, c2, c3 = st.columns([3, 1.3, 1.5])
+    c1, c2, c3 = st.columns([2, 1, 1])
     with c1:
-        pilih = st.radio("Gaya warna peta:", ["🌈 Gradasi", "🎯 Kategori (Rendah/Sedang/Tinggi)"],
-                         horizontal=True, key=f"{sk}_map_style")
+        pilih = st.selectbox("Gaya warna peta:", ["🌈 Gradasi", "🎯 Kategori"], key=f"{sk}_map_style")
     with c2:
-        three_d = st.toggle("Mode 3D", value=True, key=f"{sk}_map_3d")
+        three_d = st.toggle("Mode 3D", value=False, key=f"{sk}_map_3d")
     with c3:
-        names = st.toggle("Nama provinsi", value=True, key=f"{sk}_map_names")
+        names = st.toggle("Nama provinsi", value=False, key=f"{sk}_map_names")
     style = "kategori" if pilih.startswith("🎯") else "gradasi"
 
     if pdk is None:
-        st.error("Library **pydeck** belum terpasang. Jalankan `pip install pydeck` di terminal, "
-                 "lalu restart Streamlit. Sementara ini ditampilkan peta titik.")
+        LOGGER.warning("pydeck tidak terpasang; gunakan peta titik.")
     deck, unmatched, no_data, legend = make_deck(dfv, label, fmt, midpoint, highlight,
                                                  height, style, three_d, names)
     if deck is not None:
@@ -631,25 +774,16 @@ def show_map(dfv, label, fmt=",.0f", scale=PRICE_SCALE, midpoint=None, highlight
         except TypeError:
             st.pydeck_chart(deck, use_container_width=True)
         st.markdown(legend, unsafe_allow_html=True)
-        tips = ("🖱️ Scroll = zoom · Drag = geser · **Ctrl + drag** (atau klik kanan + drag) = putar & miringkan · "
-                "Arahkan kursor ke provinsi untuk detail") if three_d else \
-               "🖱️ Scroll = zoom · Drag = geser · Arahkan kursor ke provinsi untuk detail"
-        st.caption(tips)
     else:
         fig, unmatched = fallback_map(dfv, label, fmt, scale, midpoint, highlight, height)
         st.plotly_chart(fig, use_container_width=True, theme=None)
-        st.caption("⚠️ Peta 3D belum bisa dibuat (pydeck belum terpasang atau file batas wilayah gagal dimuat). "
-                   "Simpan GeoJSON provinsi Indonesia sebagai `assets/indonesia_prov.geojson`.")
+        st.caption("Peta batas wilayah belum tersedia; sementara ditampilkan peta titik.")
         no_data = []
 
-    if unmatched or no_data:
-        with st.expander("ℹ️ Cek kecocokan nama provinsi"):
-            if unmatched:
-                st.markdown("**Ada di datamu tapi tidak ketemu di peta:**")
-                st.write(", ".join(unmatched))
-            if no_data:
-                st.markdown("**Ada di peta tapi tidak ada datanya (abu-abu):**")
-                st.write(", ".join(no_data))
+    if unmatched:
+        LOGGER.warning("Provinsi dalam data tidak cocok dengan peta: %s", unmatched)
+    if no_data:
+        LOGGER.info("Wilayah peta tanpa data: %s", no_data)
 
 
 def prov_values(df, jenis_list, periode):
@@ -737,17 +871,7 @@ with st.sidebar:
             use_container_width=True, help=label,
         )
 
-    if not compact:
-        st.markdown('<div class="nav-label">Sumber data</div>', unsafe_allow_html=True)
-        st.markdown(
-            f"<div class='src-list'>"
-            f"🏭 <a href='{BPS_URL}' target='_blank' rel='noopener'><b>BPS</b></a> → harga grosir<br>"
-            f"🏬 <a href='{PIHPS_URL}' target='_blank' rel='noopener'><b>PIHPS</b></a> → harga provinsi<br>"
-            f"🛒 <a href='{SP2KP_URL}' target='_blank' rel='noopener'><b>SP2KP</b></a> → harga pasar</div>",
-            unsafe_allow_html=True,
-        )
-
-    st.markdown("<div style='height:60px'></div>", unsafe_allow_html=True)
+    st.markdown("<div style='height:16px'></div>", unsafe_allow_html=True)
     bg = card_background()
     if compact:
         st.markdown(
@@ -765,12 +889,13 @@ with st.sidebar:
                     <div class="name">BebekBerazz</div>
                 </div>
             </div>
-            <div class="desc">Pantau harga beras dari grosir sampai pasar, dalam satu dashboard.</div>
-            <div class="hint">Klik untuk buka sumber data ↗</div>
+            <div class="desc">Pantau harga dan produksi beras Indonesia dalam satu dashboard.</div>
+            <div class="hint">Sumber data resmi ↗</div>
             <div class="pills">
-                <a class="pill" href="{BPS_URL}" target="_blank" rel="noopener" title="BPS: harga grosir">BPS</a>
-                <a class="pill" href="{PIHPS_URL}" target="_blank" rel="noopener" title="PIHPS BI: harga provinsi">PIHPS</a>
-                <a class="pill" href="{SP2KP_URL}" target="_blank" rel="noopener" title="SP2KP Kemendag: harga pasar">SP2KP</a>
+                <a class="source-link" href="{BPS_URL}" target="_blank" rel="noopener"><b>BPS</b><span>Harga grosir ↗</span></a>
+                <a class="source-link" href="{PIHPS_URL}" target="_blank" rel="noopener"><b>PIHPS</b><span>Harga provinsi ↗</span></a>
+                <a class="source-link" href="{SP2KP_URL}" target="_blank" rel="noopener"><b>SP2KP</b><span>Harga pasar ↗</span></a>
+                <a class="source-link" href="{BDSP_URL}" target="_blank" rel="noopener"><b>BDSP</b><span>Produksi beras ↗</span></a>
             </div>
         </div>
         """, unsafe_allow_html=True)
@@ -780,840 +905,454 @@ menu = st.session_state.page
 # -----------------------------------------------------------------------------
 # 5. HEADER HALAMAN
 # -----------------------------------------------------------------------------
-st.markdown('<p class="main-title">🦆 BebekBerazz Analytics</p>', unsafe_allow_html=True)
-st.markdown('<p class="sub-title">Pemantauan harga beras Indonesia dari tingkat grosir hingga pasar</p>',
-            unsafe_allow_html=True)
-
 # -----------------------------------------------------------------------------
-# HALAMAN 1: RINGKASAN NASIONAL
+# 5. HALAMAN DASHBOARD
 # -----------------------------------------------------------------------------
-if menu == "home":
-    st.subheader("🏠 Ringkasan Nasional")
+PROV_QUERY = "SELECT * FROM province_summary ORDER BY tahun, bulan_num"
+MARKET_QUERY = "SELECT * FROM market_summary ORDER BY tahun, bulan_num"
+GROSIR_QUERY = "SELECT * FROM db_grosir.harga_nasional_bulanan ORDER BY tahun, bulan_num"
+PROD_QUERY = "SELECT * FROM db_produksi.produksi_beras ORDER BY periode"
+GAP_QUERY = "SELECT * FROM price_gap_summary ORDER BY tahun, bulan_num"
 
-    try:
-        df_grosir = load_data(
-            "SELECT * FROM db_grosir.harga_nasional_bulanan ORDER BY tahun, bulan_num"
-        )
-    except Exception:
-        df_grosir = pd.DataFrame(
-            columns=['tahun', 'bulan_num', 'bulan_nama', 'harga']
-        )
 
-    df_prov = safe_load(
-        "SELECT * FROM province_summary ORDER BY tahun, bulan_num"
-    )
+def province_data():
+    d = optional_data(PROV_QUERY, "avg_harga")
+    if d.empty:
+        return d
+    d = d.dropna(subset=["provinsi", "jenis_beras"])
+    # Setiap provinsi-jenis-periode hanya satu observasi untuk agregasi.
+    d = d.groupby(["tahun", "bulan_num", "provinsi", "jenis_beras"], as_index=False)["avg_harga"].mean()
+    return with_period(d)
 
-    df_prov = with_period(df_prov)
-    df_grosir = with_period(df_grosir)
-    if df_prov.empty:
-        st.warning("Data ritel belum tersedia.")
-        st.stop()
 
-    ritel_bulan = (
-        df_prov.groupby(['periode', 'tahun', 'bulan_num', 'bulan_nama', 'periode_label'])['avg_harga']
-        .mean().reset_index().sort_values('periode')
-    )
+def market_data():
+    d = optional_data(MARKET_QUERY, "harga")
+    if d.empty:
+        return d
+    d = d.dropna(subset=["provinsi", "nama_pasar", "jenis_beras"])
+    d = d.groupby(["tahun", "bulan_num", "provinsi", "nama_pasar", "jenis_beras"], as_index=False)["harga"].mean()
+    return with_period(d)
 
-    # Mengambil periode terbaru
-    last_m = df_prov['periode'].max()
 
-    last_prov = (
-        df_prov[df_prov['periode'] == last_m]
-        .groupby('provinsi')['avg_harga']
-        .mean()
-        .sort_values(ascending=False)
-    )
+def last_value(d, value):
+    if d.empty:
+        return None, None, None
+    d = monthly_series(d, value)
+    return d[value].iloc[-1], d["periode"].iloc[-1], pct_change(d[value], d["periode"])
 
-    grosir_last = df_grosir['harga'].iloc[-1] if not df_grosir.empty else 0
-    ritel_last = ritel_bulan['avg_harga'].iloc[-1]
-    common = ritel_bulan.merge(df_grosir[['periode', 'harga']], on='periode', how='inner').dropna(subset=['avg_harga', 'harga'])
-    common = common.sort_values('periode')
-    gap_last = common['avg_harga'].iloc[-1] - common['harga'].iloc[-1] if not common.empty else None
-    gap_note = f"Periode: {common['periode_label'].iloc[-1]}" if not common.empty else "Tidak ada periode yang cocok"
 
-    c1, c2, c3, c4 = st.columns(4)
-    with c1:
-        kpi("Grosir Nasional (terbaru)", rp(grosir_last),
-            pct_change(df_grosir['harga'], df_grosir['periode']) if not df_grosir.empty else None)
-    with c2:
-        kpi("Rata-rata Ritel Provinsi", rp(ritel_last), pct_change(ritel_bulan['avg_harga'], ritel_bulan['periode']))
-    with c3:
-        kpi("Selisih Ritel − Grosir",
-            rp(gap_last) if gap_last is not None else "-",
-            note=gap_note)
-    with c4:
-        kpi("Provinsi Termahal", last_prov.index[0],
-            note=f"{rp(last_prov.iloc[0])}/kg", small=True)
-
-    if len(ritel_bulan) >= 2:
-        first, last = ritel_bulan['avg_harga'].iloc[0], ritel_bulan['avg_harga'].iloc[-1]
-        arah = "naik" if last > first else "turun"
-        insight(f"Sejak <b>{ritel_bulan['periode_label'].iloc[0]}</b> hingga "
-                f"<b>{ritel_bulan['periode_label'].iloc[-1]}</b>, harga ritel rata-rata <b>{arah} "
-                f"{abs(last-first)/first*100:.1f}%</b>. Provinsi termurah saat ini: "
-                f"<b>{last_prov.index[-1]}</b> ({rp(last_prov.iloc[-1])}/kg).")
-
-    # ------------------------- PETA NASIONAL 3D -------------------------
-    st.markdown("##### 🗺️ Peta Harga Beras Nasional (3D)")
-    st.markdown('<p class="section-note">Makin tinggi dan makin merah balok provinsi = makin mahal harga berasnya. '
-                'Arahkan kursor ke provinsi untuk melihat detail.</p>', unsafe_allow_html=True)
-
-    bulan_opts = month_order(df_prov)
-    bmap = month_map(df_prov)
-    jenis_all = sorted(df_prov['jenis_beras'].unique())
-
-    m1, m2, m3 = st.columns(3)
-    with m1:
-        bulan_sel = st.selectbox("Periode:", bulan_opts, index=len(bulan_opts) - 1, key="home_bulan")
-    with m2:
-        mode_sel = st.selectbox("Tampilkan:", ["Harga rata-rata (Rp/kg)", "Perubahan vs bulan lalu (%)"],
-                                key="home_mode")
-    with m3:
-        jenis_sel = st.selectbox("Jenis beras:", [ALL_JENIS] + jenis_all, key="home_jenis")
-
-    jenis_filter = None if jenis_sel == ALL_JENIS else [jenis_sel]
-    periode_sel = bmap[bulan_sel]
-
-    is_change = mode_sel.startswith("Perubahan")
-    vals = None
-    if is_change:
-        vals = prov_change(df_prov, jenis_filter, periode_sel)
-        if vals is None or vals.empty:
-            st.info("Data bulan sebelumnya tidak tersedia, jadi ditampilkan harga rata-rata.")
-            is_change = False
-    if not is_change:
-        vals = prov_values(df_prov, jenis_filter, periode_sel)
-
-    if is_change:
-        label, fmt, scale, mid = "Perubahan (%)", "+.2f", CHANGE_SCALE, 0
-        fmt_txt = lambda v: f"{v:+.2f}%"
-    else:
-        label, fmt, scale, mid = "Rp/kg", ",.0f", PRICE_SCALE, None
-        fmt_txt = lambda v: f"{v:,.0f}"
-
-    if vals.empty:
-        st.info("Tidak ada data untuk jenis beras dan periode pilihan.")
-    else:
-        show_map(vals, label, fmt=fmt, scale=scale, midpoint=mid, height=600)
-    st.caption(f"📅 {bulan_sel} · {jenis_sel}")
-
-    # ------------------------- PERINGKAT -------------------------
-    asc = vals.sort_values("nilai")
-    top5 = asc.tail(5)
-    bot5 = asc.head(5).sort_values("nilai", ascending=False)
-    rk1, rk2 = st.columns(2)
-    for col, d, color, ttl in [(rk1, top5, "#F56565", "🔺 5 Provinsi Tertinggi"),
-                               (rk2, bot5, "#48BB78", "🔻 5 Provinsi Terendah")]:
-        with col:
-            f = px.bar(d, x='nilai', y='provinsi', orientation='h',
-                       text=d['nilai'].map(fmt_txt), title=ttl)
-            f.update_traces(marker_color=color, textposition="inside")
-            f.update_layout(xaxis_title=label, yaxis_title=None, hovermode="closest")
-            if not is_change and not d.empty:
-                f.update_xaxes(range=[d['nilai'].min() * 0.9, d['nilai'].max() * 1.02])
-            st.plotly_chart(style_fig(f, 300, False), use_container_width=True)
-
-      # ------------------------- TREN -------------------------
-    st.markdown("<br>", unsafe_allow_html=True)
-
-    # Rentang periode penuh dari gabungan data grosir & ritel
-    semua_periode = pd.concat([df_grosir['periode'], ritel_bulan['periode']]).dropna()
-    min_periode = semua_periode.min()
-    max_periode = semua_periode.max()
-
-    full_periods = pd.DataFrame({
-        'periode': pd.date_range(start=min_periode, end=max_periode, freq='MS')
-    })
-
-    # Merge grosir ke timeline penuh
-    grosir_plot = full_periods.merge(
-        df_grosir[['periode', 'harga']],
-        on='periode',
-        how='left'
-    )
-
-    # Merge ritel ke timeline penuh
-    ritel_plot = full_periods.merge(
-        ritel_bulan[['periode', 'avg_harga']],
-        on='periode',
-        how='left'
-    )
-
-    fig = go.Figure()
-
-    fig.add_trace(go.Scatter(
-        x=grosir_plot['periode'],
-        y=grosir_plot['harga'],
-        name="Grosir (BPS)",
-        mode="lines+markers",
-        line=dict(color="#F6C445", width=3),
-        fill="tozeroy",
-        fillcolor="rgba(246,196,69,.08)",
-        connectgaps=False
-    ))
-
-    fig.add_trace(go.Scatter(
-        x=ritel_plot['periode'],
-        y=ritel_plot['avg_harga'],
-        name="Ritel Provinsi (PIHPS)",
-        mode="lines+markers",
-        line=dict(color="#4299E1", width=3),
-        connectgaps=False
-    ))
-
-    fig.update_layout(
-        title="Tren Harga: Grosir vs Ritel (Rp/kg)",
-        xaxis_title="Periode",
-        yaxis_title="Harga (Rp/kg)"
-    )
-
-    fig.update_xaxes(
-        type="date",
-        dtick="M1",
-        tickformat="%b %Y",
-        tickangle=-45,
-        hoverformat="%B %Y",
-        tickfont=dict(size=10)
-    )
-
-    ys = []
-    if 'harga' in grosir_plot.columns:
-        ys += list(grosir_plot['harga'].dropna())
-    if 'avg_harga' in ritel_plot.columns:
-        ys += list(ritel_plot['avg_harga'].dropna())
-
-    if ys:
-        fig.update_yaxes(range=[min(ys) * 0.97, max(ys) * 1.03])
-
-    fig = style_fig(fig, 470)
-    fig.update_layout(
-        margin=dict(l=10, r=10, t=50, b=110),
-        legend=dict(orientation="h", y=-0.35, x=0)
-    )
-
+def rank_bars(d, name, value, title, color, height=360, highlight=None, unit="Rp/kg"):
+    if d.empty:
+        st.info("Tidak ada data pada pilihan ini.")
+        return
+    d = d.sort_values(value, ascending=True)
+    colors = ["#F6C445" if x == highlight else color for x in d[name]]
+    fig = go.Figure(go.Bar(x=d[value], y=d[name], orientation="h", marker_color=colors,
+                          text=[fmt_number(x, 1 if unit == "%" else 0) for x in d[value]],
+                          textposition="auto", cliponaxis=False,
+                          hovertemplate=f"%{{y}}<br>%{{x:,.1f}} {unit}<extra></extra>"))
+    fig.update_layout(title=title, xaxis_title=unit, yaxis_title=None)
+    fig = style_fig(fig, height, False)
+    fig.update_layout(hovermode="closest", margin=dict(l=10, r=45, t=50, b=30))
+    fig.update_xaxes(rangemode="tozero", zeroline=True, zerolinecolor="#8A94A5")
+    fig.update_yaxes(automargin=True, tickfont=dict(size=11), tickformat=None)
     st.plotly_chart(fig, use_container_width=True)
 
-    # ------------------------- PRODUKSI BERAS NASIONAL -------------------------
-    try:
-        df_prod = load_data("SELECT * FROM db_produksi.produksi_beras ORDER BY periode")
-    except Exception:
-        df_prod = pd.DataFrame(columns=['tahun', 'bulan_num', 'bulan_nama', 'produksi_ton'])
 
-    if not df_prod.empty:
-        st.markdown("<br>", unsafe_allow_html=True)
-        st.divider()
-        st.markdown("##### 🌾 Produksi Beras Nasional Bulanan (BDSP)")
-        st.markdown(
-            '<p class="section-note">Gambaran pasokan dan pola musim panen beras nasional '
-            '(dalam satuan ton).</p>',
-            unsafe_allow_html=True,
-        )
+def map_change(d, kinds, period):
+    # Bandingkan keranjang jenis yang sama pada kedua bulan di tiap provinsi.
+    part = d if not kinds else d[d["jenis_beras"].isin(kinds)]
+    now = part[part["periode"] == period]
+    before = part[part["periode"] == pd.Timestamp(period)-pd.DateOffset(months=1)]
+    pairs = now.merge(before, on=["provinsi", "jenis_beras"], suffixes=("_now", "_before"))
+    if pairs.empty:
+        return pd.DataFrame(columns=["provinsi", "nilai"])
+    pairs = pairs.groupby("provinsi", as_index=False)[["avg_harga_now", "avg_harga_before"]].mean()
+    pairs["nilai"] = (pairs["avg_harga_now"] / pairs["avg_harga_before"] - 1) * 100
+    return pairs[["provinsi", "nilai"]]
 
-        tahun_opts = sorted(df_prod['tahun'].unique())
-        py1, _ = st.columns([1, 3])
-        with py1:
-            tahun_prod_sel = st.selectbox(
-                "Tahun Produksi:",
-                tahun_opts,
-                index=len(tahun_opts) - 1,
-                key="home_tahun_prod",
-            )
 
-        dp = df_prod[df_prod['tahun'] == tahun_prod_sel].sort_values('bulan_num')
-
-        total_prod = dp['produksi_ton'].sum()
-        puncak_row = dp.loc[dp['produksi_ton'].idxmax()]
-        terendah_row = dp.loc[dp['produksi_ton'].idxmin()]
-
-        pk1, pk2, pk3 = st.columns(3)
-        with pk1:
-            kpi(f"Total Produksi ({tahun_prod_sel})", f"{total_prod:,.0f} ton",
-                note=f"Rata-rata {dp['produksi_ton'].mean():,.0f} ton/bulan")
-        with pk2:
-            kpi("Puncak Panen (Tertinggi)", puncak_row['bulan_nama'],
-                note=f"{puncak_row['produksi_ton']:,.0f} ton", small=True)
-        with pk3:
-            kpi("Produksi Terendah (Paceklik)", terendah_row['bulan_nama'],
-                note=f"{terendah_row['produksi_ton']:,.0f} ton", small=True)
-
-        insight(
-            f"Pada tahun <b>{tahun_prod_sel}</b>, puncak produksi beras nasional terjadi pada bulan "
-            f"<b>{puncak_row['bulan_nama']}</b> ({puncak_row['produksi_ton']:,.0f} ton) dan "
-            f"titik terendah pada bulan <b>{terendah_row['bulan_nama']}</b> "
-            f"({terendah_row['produksi_ton']:,.0f} ton)."
-        )
-
-        fig_prod = go.Figure()
-        fig_prod.add_trace(go.Bar(
-            x=dp['bulan_nama'],
-            y=dp['produksi_ton'],
-            name="Produksi (Ton)",
-            marker_color="#48BB78",
-            text=dp['produksi_ton'].map(lambda v: f"{v/1e6:.2f} jt"),
-            textposition="outside",
-            hovertemplate="<b>%{x}</b><br>%{y:,.2f} ton<extra></extra>",
-        ))
-        fig_prod.add_trace(go.Scatter(
-            x=dp['bulan_nama'],
-            y=dp['produksi_ton'],
-            name="Tren Bulanan",
-            mode="lines+markers",
-            line=dict(color="#F6C445", width=2.5),
-            hoverinfo="skip",
-        ))
-        fig_prod.update_layout(
-            title=f"Tren Produksi Beras Nasional Tahun {tahun_prod_sel} (Ton)",
-            xaxis_title="Bulan",
-            yaxis_title="Produksi (Ton)",
-        )
-        fig_prod.update_yaxes(range=[0, dp['produksi_ton'].max() * 1.15])
-        st.plotly_chart(style_fig(fig_prod, 400), use_container_width=True)
-
-        # ---------------- PERBANDINGAN PRODUKSI & HARGA PASAR ----------------
-        st.markdown("<br>", unsafe_allow_html=True)
-        st.divider()
-        st.markdown("##### 📊 Perbandingan Produksi Beras dan Harga Pasar")
-        st.markdown(
-            '<p class="section-note">Harga pasar dihitung sebagai rata-rata '
-            'harga Beras Medium dari pasar yang tercatat pada bulan yang sama.</p>',
-            unsafe_allow_html=True,
-        )
-
-        try:
-            df_market_cmp = load_data("SELECT * FROM market_summary")
-        except Exception as e:
-            df_market_cmp = pd.DataFrame()
-            st.warning(f"Data harga pasar belum dapat dibaca: {e}")
-
-        # Pencocokan hanya valid jika data harga pasar memiliki kolom tahun.
-        if df_market_cmp.empty:
-            st.info("Data harga pasar belum tersedia untuk dibandingkan.")
-        elif "tahun" not in df_market_cmp.columns:
-            st.warning(
-                "Perbandingan belum dihitung karena tabel market_summary belum memiliki "
-                "kolom tahun. Kolom tahun diperlukan agar Februari 2024 tidak tercampur "
-                "dengan Februari 2025. Tambahkan tahun pada proses transformasi data SP2KP."
-            )
-        else:
-            # Pilih kategori Medium sebagai pembanding utama.
-            medium_mask = df_market_cmp["jenis_beras"].astype(str).str.contains(
-                "medium", case=False, na=False
-            )
-            df_medium = df_market_cmp.loc[medium_mask].copy()
-
-            if df_medium.empty:
-                st.warning(
-                    "Kategori Beras Medium tidak ditemukan pada data pasar. "
-                    "Periksa penamaan pada kolom jenis_beras."
-                )
-            else:
-                # Agregasi seluruh pasar per tahun-bulan. Setiap baris pasar
-                # menjadi satu observasi dalam rata-rata sederhana.
-                harga_bulanan = (
-                    df_medium.groupby(["tahun", "bulan_num"], as_index=False)
-                    .agg(
-                        harga_pasar_rata=("harga", "mean"),
-                        jumlah_observasi=("harga", "count"),
-                    )
-                )
-
-                produksi_bulanan = (
-                    df_prod.groupby(["tahun", "bulan_num"], as_index=False)
-                    .agg(produksi_ton=("produksi_ton", "mean"))
-                )
-
-                perbandingan = produksi_bulanan.merge(
-                    harga_bulanan,
-                    on=["tahun", "bulan_num"],
-                    how="inner",
-                )
-
-                nama_bulan = {
-                    1: "Januari", 2: "Februari", 3: "Maret", 4: "April",
-                    5: "Mei", 6: "Juni", 7: "Juli", 8: "Agustus",
-                    9: "September", 10: "Oktober", 11: "November", 12: "Desember",
-                }
-
-                if perbandingan.empty:
-                    st.info(
-                        "Belum ada pasangan periode tahun-bulan yang cocok antara "
-                        "data produksi dan harga pasar."
-                    )
-                else:
-                    perbandingan["bulan_nama"] = perbandingan["bulan_num"].map(nama_bulan)
-                    perbandingan["periode_label"] = (
-                        perbandingan["bulan_nama"] + " " +
-                        perbandingan["tahun"].astype(str)
-                    )
-                    perbandingan = perbandingan.sort_values(["tahun", "bulan_num"])
-
-                    st.caption(
-                        f"Periode yang berhasil dicocokkan: {len(perbandingan)} bulan · "
-                        "Kategori harga: Beras Medium · Agregasi: rata-rata sederhana antarobservasi pasar"
-                    )
-
-                    fig_compare = go.Figure()
-                    fig_compare.add_trace(go.Scatter(
-                        x=perbandingan["periode_label"],
-                        y=perbandingan["produksi_ton"],
-                        name="Produksi (ton)",
-                        mode="lines+markers",
-                        line=dict(color="#48BB78", width=3),
-                        yaxis="y",
-                    ))
-                    fig_compare.add_trace(go.Scatter(
-                        x=perbandingan["periode_label"],
-                        y=perbandingan["harga_pasar_rata"],
-                        name="Rata-rata harga Medium (Rp/kg)",
-                        mode="lines+markers",
-                        line=dict(color="#F6C445", width=3),
-                        yaxis="y2",
-                    ))
-                    fig_compare.update_layout(
-                        title="Tren Produksi Beras vs Rata-rata Harga Pasar Medium",
-                        xaxis_title="Periode",
-                        yaxis=dict(title="Produksi (ton)", side="left"),
-                        yaxis2=dict(
-                            title="Harga pasar (Rp/kg)",
-                            overlaying="y",
-                            side="right",
-                            showgrid=False,
-                        ),
-                        legend=dict(orientation="h", y=-0.25, x=0),
-                    )
-                    st.plotly_chart(
-                        style_fig(fig_compare, 440, False),
-                        use_container_width=True,
-                    )
-
-                    if len(perbandingan) >= 2:
-                        korelasi = perbandingan[
-                            ["produksi_ton", "harga_pasar_rata"]
-                        ].corr(method="pearson").iloc[0, 1]
-                        kc1, kc2, kc3 = st.columns(3)
-                        with kc1:
-                            kpi(
-                                "Korelasi Pearson",
-                                f"{korelasi:.3f}" if pd.notna(korelasi) else "-",
-                                note="Produksi vs harga pasar Medium",
-                            )
-                        with kc2:
-                            kpi(
-                                "Rata-rata Produksi",
-                                f"{perbandingan['produksi_ton'].mean():,.0f} ton",
-                                note="Pada periode yang cocok",
-                            )
-                        with kc3:
-                            kpi(
-                                "Rata-rata Harga Pasar",
-                                rp(perbandingan["harga_pasar_rata"].mean()),
-                                note="Beras Medium (Rp/kg)",
-                            )
-
-                        if pd.isna(korelasi):
-                            interpretasi = "Korelasi tidak dapat dihitung karena salah satu variabel tidak bervariasi."
-                        elif korelasi <= -0.5:
-                            interpretasi = "Hubungan linear negatif cukup kuat: produksi yang lebih tinggi cenderung beriringan dengan harga yang lebih rendah."
-                        elif korelasi < -0.2:
-                            interpretasi = "Hubungan linear negatif lemah hingga sedang."
-                        elif korelasi < 0.2:
-                            interpretasi = "Hubungan linear sangat lemah atau hampir tidak terlihat."
-                        elif korelasi < 0.5:
-                            interpretasi = "Hubungan linear positif lemah hingga sedang."
-                        else:
-                            interpretasi = "Hubungan linear positif cukup kuat."
-                        insight(
-                            interpretasi +
-                            " Korelasi menunjukkan keterkaitan, bukan bukti sebab-akibat."
-                        )
-
-                    with st.expander("📋 Lihat data hasil pencocokan produksi dan harga"):
-                        st.dataframe(
-                            perbandingan[
-                                ["tahun", "bulan_nama", "produksi_ton",
-                                 "harga_pasar_rata", "jumlah_observasi"]
-                            ].rename(columns={
-                                "tahun": "Tahun",
-                                "bulan_nama": "Bulan",
-                                "produksi_ton": "Produksi (ton)",
-                                "harga_pasar_rata": "Rata-rata harga Medium (Rp/kg)",
-                                "jumlah_observasi": "Jumlah observasi pasar",
-                            }).style.format({
-                                "Produksi (ton)": "{:,.0f}",
-                                "Rata-rata harga Medium (Rp/kg)": "Rp {:,.0f}",
-                            }),
-                            use_container_width=True,
-                        )
-
-# -----------------------------------------------------------------------------
-# HALAMAN 2: ANALISIS PROVINSI
-# -----------------------------------------------------------------------------
-elif menu == "prov":
-    st.subheader("🗺️ Analisis Provinsi")
-    df_prov = with_period(safe_load("SELECT * FROM province_summary ORDER BY tahun, bulan_num"))
+def home_prices(df_prov, df_grosir):
+    ritel = national_retail(df_prov) if not df_prov.empty else pd.DataFrame()
+    grosir = monthly_series(df_grosir, "harga") if not df_grosir.empty else pd.DataFrame()
+    gv, gp, gd = last_value(grosir, "harga")
+    rv, rp_date, rd = last_value(ritel, "avg_harga")
+    common = (ritel.merge(grosir, on="periode", how="inner").sort_values("periode")
+              if not ritel.empty and not grosir.empty else pd.DataFrame())
+    gap = None if common.empty else common["avg_harga"].iloc[-1] - common["harga"].iloc[-1]
+    gap_note = "Tidak ada bulan yang cocok" if common.empty else period_label(common["periode"].iloc[-1])
+    latest_prov = (prov_values(df_prov, None, rp_date).sort_values("nilai", ascending=False)
+                   if rp_date is not None else pd.DataFrame())
+    c1,c2,c3,c4 = st.columns(4)
+    with c1:
+        kpi("Harga grosir (Rp/kg)", rp(gv), gd, period_label(gp) if gp is not None else "Data tidak tersedia")
+    with c2:
+        kpi("Rata-rata ritel (Rp/kg)", rp(rv), rd, period_label(rp_date) if rp_date is not None else "Data tidak tersedia")
+    with c3:
+        kpi("Ritel − grosir (Rp/kg)", rp(gap), note=gap_note)
+    with c4:
+        kpi("Provinsi termahal", latest_prov.iloc[0]["provinsi"] if not latest_prov.empty else "—",
+            note=f"{rp(latest_prov.iloc[0]['nilai'])}/kg · {period_label(rp_date)}" if not latest_prov.empty else "Data tidak tersedia", small=True)
+    st.caption("Ritel: rata-rata sederhana antarprovinsi, dengan bobot sama per provinsi; jenis beras mengikuti data yang tersedia. Selisih bukan margin distribusi.")
+    if len(ritel) >= 2:
+        first, last = ritel.iloc[0], ritel.iloc[-1]
+        change = (last["avg_harga"] / first["avg_harga"] - 1) * 100
+        arah = "naik" if change > 0 else "turun" if change < 0 else "tetap"
+        low = latest_prov.iloc[-1]
+        insight(f"{period_label(first['periode'])} – {period_label(last['periode'])}: harga ritel rata-rata <b>{arah} {fmt_number(abs(change),1)}%</b>. "
+                f"Provinsi termurah pada periode terbaru: <b>{html.escape(str(low['provinsi']))}</b> ({rp(low['nilai'])}/kg).")
+    if not ritel.empty or not grosir.empty:
+        fig = go.Figure()
+        dates = []
+        if not grosir.empty:
+            plot_series(fig, grosir, "harga", "Grosir (BPS)", "#F6C445")
+            dates.extend(grosir["periode"])
+        if not ritel.empty:
+            plot_series(fig, ritel, "avg_harga", "Ritel provinsi (PIHPS)", "#4299E1")
+            dates.extend(ritel["periode"])
+        fig.update_layout(title="Tren harga grosir vs ritel", yaxis_title="Harga (Rp/kg)")
+        st.plotly_chart(style_period_fig(fig, dates), use_container_width=True)
+        st.caption("Garis mengikuti cakupan masing-masing sumber; perbedaan kualitas dan cakupan dapat memengaruhi perbandingan.")
     if df_prov.empty:
-        st.warning("Data provinsi belum tersedia.")
-        st.stop()
-
-    c1, c2 = st.columns([1, 2])
+        st.warning("Data ritel provinsi belum tersedia; peta dan peringkat tidak dapat ditampilkan.")
+        return
+    st.markdown("##### 🗺️ Peta harga beras nasional")
+    c1,c2,c3 = st.columns(3)
     with c1:
-        selected_prov = st.selectbox("Pilih Provinsi:", sorted(df_prov['provinsi'].unique()))
+        kind = st.selectbox("Jenis beras:", [ALL_JENIS] + sorted(df_prov["jenis_beras"].unique()), key="home_jenis")
+    kinds = None if kind == ALL_JENIS else [kind]
+    eligible = df_prov if kinds is None else df_prov[df_prov["jenis_beras"].isin(kinds)]
+    options = month_order(eligible)
     with c2:
-        all_jenis = sorted(df_prov['jenis_beras'].unique())
-        selected_jenis = st.multiselect("Jenis Beras:", all_jenis, default=all_jenis)
-
-    if not selected_jenis:
-        st.warning("Pilih minimal satu jenis beras.")
-        st.stop()
-
-    d = df_prov[(df_prov['provinsi'] == selected_prov) &
-                (df_prov['jenis_beras'].isin(selected_jenis))]
-    if d.empty:
-        st.warning("Tidak ada data untuk provinsi dan jenis beras pilihan.")
-        st.stop()
-    nasional = (df_prov[df_prov['jenis_beras'].isin(selected_jenis)]
-                .groupby('periode', as_index=False)['avg_harga'].mean()
-                .sort_values('periode'))
-
-    prov_bulan = d.groupby('periode', as_index=False)['avg_harga'].mean().sort_values('periode')
-    k1, k2, k3 = st.columns(3)
-    with k1:
-        kpi("Harga Terbaru (rata-rata)", rp(prov_bulan['avg_harga'].iloc[-1]),
-            pct_change(prov_bulan['avg_harga'], prov_bulan['periode']))
-    with k2:
-        selisih = prov_bulan['avg_harga'].iloc[-1] - nasional.loc[nasional['periode'] == prov_bulan['periode'].iloc[-1], 'avg_harga'].iloc[0]
-        kpi("vs Rata-rata Nasional", f"{'+' if selisih >= 0 else '−'}{rp(abs(selisih))}",
-            note="lebih mahal dari nasional" if selisih > 0 else "lebih murah dari nasional")
-    with k3:
-        kpi("Rentang Periode", f"{rp(prov_bulan['avg_harga'].min())} – {rp(prov_bulan['avg_harga'].max())}",
-            note="harga terendah – tertinggi", small=True)
-
-    st.markdown("<br>", unsafe_allow_html=True)
-
-    fig = px.line(d, x='periode', y='avg_harga', color='jenis_beras', markers=True,
-                  title=f"Perkembangan Harga Beras di {selected_prov}",
-                  labels={'periode': 'Periode', 'avg_harga': 'Rp/kg', 'jenis_beras': 'Jenis'},
-                  color_discrete_sequence=COLOR_PALETTE)
-    fig.add_trace(go.Scatter(x=nasional['periode'], y=nasional['avg_harga'],
-                             name="Rata-rata Nasional", mode="lines",
-                             line=dict(color="#FFFFFF", dash="dash", width=2)))
-    st.plotly_chart(style_period_fig(fig), use_container_width=True)
-
-    # ------------------------- PETA PROVINSI 3D -------------------------
-    st.markdown("##### 🗺️ Peta Perbandingan Antar Provinsi (3D)")
-    st.markdown(f'<p class="section-note">Provinsi pilihanmu (<b>{selected_prov}</b>) ditandai garis putih tebal. '
-                'Makin tinggi dan makin merah = makin mahal.</p>', unsafe_allow_html=True)
-
-    bulan_opts = month_order(df_prov)
-    bmap = month_map(df_prov)
-    mc1, _ = st.columns([1, 2])
-    with mc1:
-        bulan_peta = st.selectbox("Periode pada peta:", bulan_opts,
-                                  index=len(bulan_opts) - 1, key="prov_bulan")
-
-    vals = prov_values(df_prov, selected_jenis, bmap[bulan_peta])
+        selected = st.selectbox("Periode:", options, index=len(options)-1, key="home_bulan")
+    with c3:
+        mode = st.selectbox("Tampilkan:", ["Harga rata-rata (Rp/kg)", "Perubahan vs bulan lalu (%)"], key="home_mode")
+    period = month_map(eligible)[selected]
+    is_change = mode.startswith("Perubahan")
+    vals = map_change(df_prov, kinds, period) if is_change else prov_values(df_prov, kinds, period)
     if vals.empty:
-        st.info("Tidak ada data untuk jenis beras dan periode pilihan.")
-        st.stop()
-    ranked = vals.sort_values("nilai", ascending=False).reset_index(drop=True)
-    pos = ranked.index[ranked["provinsi"] == selected_prov]
-    if len(pos):
-        insight(f"Pada <b>{bulan_peta}</b>, <b>{selected_prov}</b> berada di peringkat "
-                f"<b>{pos[0] + 1} dari {len(ranked)}</b> provinsi termahal "
-                f"({rp(ranked.loc[pos[0], 'nilai'])}/kg).")
+        st.info("Data untuk perbandingan bulan sebelumnya belum tersedia." if is_change else "Data tidak tersedia untuk pilihan ini.")
+        return
+    if is_change:
+        st.caption("Merah = kenaikan, hijau = penurunan. Dalam mode 3D, tinggi menunjukkan besarnya perubahan, bukan arahnya.")
+        show_map(vals, "Perubahan (%)", fmt="+.2f", scale=CHANGE_SCALE, midpoint=0, height=465)
     else:
-        st.info(f"{selected_prov} belum punya data pada {bulan_peta}.")
-
-    h = max(580, len(ranked) * 17)
-    col_map, col_bar = st.columns([3, 2])
-    with col_map:
-        show_map(vals, "Rp/kg", highlight=selected_prov, height=h)
-    with col_bar:
-        asc = vals.sort_values("nilai")
-        colors = ["#F6C445" if p == selected_prov else "#4A5568" for p in asc["provinsi"]]
-        fb = go.Figure(go.Bar(
-            x=asc["nilai"], y=asc["provinsi"], orientation="h",
-            marker_color=colors, text=asc["nilai"].map(lambda v: f"{v:,.0f}"),
-            textposition="outside", cliponaxis=False,
-            hovertemplate="<b>%{y}</b><br>Rp %{x:,.0f}/kg<extra></extra>",
-        ))
-        fb.update_layout(title="Peringkat Harga per Provinsi")
-        fb.update_xaxes(range=[asc["nilai"].min() * 0.9, asc["nilai"].max() * 1.08])
-        fb = style_fig(fb, h, False)
-        fb.update_layout(hovermode="closest", margin=dict(l=10, r=40, t=50, b=10))
-        fb.update_yaxes(tickfont=dict(size=10), tickformat=None)
-        st.plotly_chart(fb, use_container_width=True)
-
-# -----------------------------------------------------------------------------
-# HALAMAN 3: JELAJAH PASAR
-# -----------------------------------------------------------------------------
-# -----------------------------------------------------------------------------
-# HALAMAN 3: JELAJAH PASAR
-# -----------------------------------------------------------------------------
-elif menu == "market":
-    st.subheader("🏪 Jelajah Pasar")
-    df_market = with_period(safe_load("SELECT * FROM market_summary ORDER BY tahun, bulan_num"))
-    if df_market.empty:
-        st.warning("Data pasar belum tersedia.")
-        st.stop()
-
-    # Filter tahun sebelum pemilihan pasar; default tetap seluruh histori.
-    tahun_market_opts = sorted(df_market['tahun'].unique().tolist())
-    st.caption("Tahun tersedia di database pasar: " + ", ".join(map(str, tahun_market_opts)))
-    tahun_market = st.selectbox(
-        "Tahun data pasar:", ["Semua tahun"] + tahun_market_opts,
-        key="market_year", format_func=str,
-    )
-    if tahun_market != "Semua tahun":
-        df_market = df_market[df_market['tahun'] == tahun_market].copy()
-
-    c1, c2 = st.columns(2)
+        show_map(vals, "Rp/kg", height=465)
+    st.caption(f"{selected} · {kind} · {len(vals)} provinsi terdata")
+    asc = vals.sort_values("nilai")
+    c1,c2 = st.columns(2)
     with c1:
-        selected_prov = st.selectbox("Pilih Provinsi:", sorted(df_market['provinsi'].unique()))
-    df_mp = df_market[df_market['provinsi'] == selected_prov]
+        rank_bars(asc.tail(5), "provinsi", "nilai", "5 perubahan tertinggi" if is_change else "5 provinsi termahal", "#F56565", 300, unit="%" if is_change else "Rp/kg")
     with c2:
-        selected_pasar = st.selectbox("Pilih Pasar:", sorted(df_mp['nama_pasar'].unique()))
+        rank_bars(asc.head(5), "provinsi", "nilai", "5 perubahan terendah" if is_change else "5 provinsi termurah", "#48BB78", 300, unit="%" if is_change else "Rp/kg")
 
-    d = df_mp[df_mp['nama_pasar'] == selected_pasar]
 
-    periode_pasar = month_order(d)
-    st.caption(f"Data pasar terpilih: {periode_pasar[0]} – {periode_pasar[-1]} · "
-               f"{len(periode_pasar)} periode tersedia")
-    if tahun_market == "Semua tahun" and len(periode_pasar) < df_market['periode'].nunique():
-        st.caption("Tidak semua pasar memiliki data di setiap bulan; grafik hanya menampilkan observasi yang tersedia.")
-    last_m = d['periode'].max()
-    st.markdown(f"**Harga terakhir tersedia: {periode_pasar[-1]}**")
-    latest = d[d['periode'] == last_m].groupby('jenis_beras')['harga'].mean()
-    cols = st.columns(max(len(latest), 1))
-    for col, (jenis, val) in zip(cols, latest.items()):
-        hist = d[d['jenis_beras'] == jenis].groupby('periode', as_index=False)['harga'].mean().sort_values('periode')
+def home_production():
+    prod = optional_data(PROD_QUERY, "produksi_ton")
+    if prod.empty:
+        st.warning("Data produksi beras belum tersedia.")
+        return
+    # Sumber sebelumnya menyimpan produksi nasional bulanan. Rata-rata baris
+    # ganda mencegah penghitungan ganda nilai nasional; bukan menjumlah wilayah.
+    prod = prod.groupby(["tahun", "bulan_num"], as_index=False)["produksi_ton"].mean()
+    prod = with_period(prod)
+    d = select_year(prod, "Tahun produksi dan harga:", "home_tahun_prod")
+    st.caption(f"Produksi nasional (BDSP): {period_caption(d)}. Total hanya menjumlah bulan yang tersedia.")
+    high, low = d.loc[d["produksi_ton"].idxmax()], d.loc[d["produksi_ton"].idxmin()]
+    c1,c2,c3 = st.columns(3)
+    with c1:
+        kpi("Total produksi terdata", f"{fmt_number(d['produksi_ton'].sum())} ton", note=f"{len(d)} bulan · {fmt_number(d['produksi_ton'].mean())} ton/bulan", small=True)
+    with c2:
+        kpi("Produksi tertinggi", period_label(high["periode"]), note=f"{fmt_number(high['produksi_ton'])} ton", small=True)
+    with c3:
+        kpi("Produksi terendah", period_label(low["periode"]), note=f"{fmt_number(low['produksi_ton'])} ton", small=True)
+    fig = go.Figure(go.Bar(x=d["periode"], y=d["produksi_ton"], width=18*86400000,
+                          marker_color="#48BB78", name="Produksi (ton)",
+                          customdata=d["periode_label"], hovertemplate="%{customdata}<br>%{y:,.0f} ton<extra></extra>"))
+    fig.update_layout(title="Produksi beras nasional bulanan", yaxis_title="Produksi (ton)")
+    fig.update_yaxes(rangemode="tozero")
+    fig = style_period_fig(fig, d["periode"], 380, False)
+    # Bar membutuhkan ruang setengah lebar di kedua ujung; tick tetap bulan data.
+    fig.update_xaxes(range=[d["periode"].min()-pd.Timedelta(days=12), d["periode"].max()+pd.Timedelta(days=12)])
+    st.plotly_chart(fig, use_container_width=True)
+    st.markdown("##### 📊 Produksi beras vs harga pasar")
+    market = market_data()
+    if market.empty:
+        st.info("Data harga pasar belum tersedia untuk dibandingkan.")
+        return
+    med = market[market["jenis_beras"].str.contains("medium", case=False, na=False)]
+    if med.empty:
+        st.info("Kategori Beras Medium tidak ditemukan.")
+        return
+    # Satu pasar pada satu bulan mendapat satu bobot, termasuk nama pasar yang sama di provinsi berbeda.
+    med = med.groupby(["periode", "provinsi", "nama_pasar"], as_index=False)["harga"].mean()
+    harga = med.groupby("periode", as_index=False).agg(harga_pasar_rata=("harga", "mean"), jumlah_pasar=("harga", "count"))
+    matched = d.merge(harga, on="periode", how="inner").sort_values("periode")
+    if matched.empty:
+        st.info("Belum ada periode produksi dan harga pasar yang cocok.")
+        return
+    st.caption(f"{period_caption(matched)} · Beras Medium (SP2KP), rata-rata sederhana antar pasar terdata; cakupan pasar dapat berubah.")
+    fig = go.Figure(go.Bar(x=matched["periode"], y=matched["produksi_ton"], width=18*86400000,
+                           name="Produksi (ton)", marker_color="#48BB78", opacity=.65,
+                           customdata=matched["periode_label"], hovertemplate="%{customdata}<br>%{y:,.0f} ton<extra>Produksi</extra>"))
+    plot_series(fig, matched, "harga_pasar_rata", "Harga Medium (Rp/kg)", "#F6C445", axis="y2")
+    fig.update_layout(title="Perbandingan produksi dan harga Beras Medium", yaxis=dict(title="Produksi (ton)", rangemode="tozero"),
+                      yaxis2=dict(title="Harga (Rp/kg)", overlaying="y", side="right", showgrid=False, tickformat=","),
+                      hovermode="x unified")
+    fig = style_period_fig(fig, matched["periode"], 425)
+    fig.update_layout(margin=dict(l=15,r=65,t=50,b=85))
+    fig.update_xaxes(range=[matched["periode"].min()-pd.Timedelta(days=12),matched["periode"].max()+pd.Timedelta(days=12)])
+    st.plotly_chart(fig, use_container_width=True)
+    n = len(matched)
+    if n >= 3 and matched["produksi_ton"].nunique()>1 and matched["harga_pasar_rata"].nunique()>1:
+        r = matched[["produksi_ton", "harga_pasar_rata"]].corr().iloc[0,1]
+        direction = "negatif" if r < 0 else "positif" if r > 0 else "nol"
+        insight(f"Korelasi Pearson: <b>{fmt_number(r,3)}</b> ({n} bulan). Hubungan linear {direction}; "
+                "korelasi deskriptif ini bukan bukti sebab-akibat dan belum mengendalikan tren, musim, atau perubahan cakupan pasar.")
+    else:
+        st.caption("Korelasi tidak ditampilkan: perlu minimal tiga pasangan bulan dan variasi pada kedua variabel.")
+    with st.expander("📋 Lihat dan unduh data produksi & harga"):
+        table = matched.set_index("periode_label")[["produksi_ton", "harga_pasar_rata", "jumlah_pasar"]].rename(columns={"produksi_ton":"Produksi (ton)","harga_pasar_rata":"Harga Medium (Rp/kg)","jumlah_pasar":"Jumlah pasar"})
+        table.index.name = "Periode"
+        csv_table(table.round(2), "produksi_vs_harga.csv", "prod_cmp_download")
+        st.caption("Data produksi seluruh bulan pada tahun pilihan, termasuk yang tidak memiliki pasangan harga.")
+        table_prod = d.set_index("periode_label")[["produksi_ton"]].rename(columns={"produksi_ton":"Produksi (ton)"})
+        table_prod.index.name = "Periode"
+        csv_table(table_prod, "produksi_beras.csv", "prod_download")
+
+
+def page_home():
+    st.subheader("🏠 Ringkasan Nasional")
+    tab_prices, tab_prod = st.tabs(["Harga Beras", "Produksi & Harga"])
+    with tab_prices:
+        home_prices(province_data(), optional_data(GROSIR_QUERY, "harga"))
+    with tab_prod:
+        home_production()
+
+
+def page_province():
+    st.subheader("🗺️ Analisis Provinsi")
+    df = province_data()
+    if df.empty:
+        st.warning("Data provinsi belum tersedia.")
+        return
+    c1,c2 = st.columns([1,1])
+    with c1:
+        dyear = select_year(df, "Tahun:", "prov_year")
+    with c2:
+        prov = st.selectbox("Pilih provinsi:", sorted(dyear["provinsi"].unique()), key="prov_select")
+    kinds_all = sorted(dyear.loc[dyear["provinsi"] == prov,"jenis_beras"].unique())
+    kinds = st.multiselect("Jenis beras:", kinds_all, default=kinds_all, key=f"prov_kinds_{prov}_{dyear['tahun'].min()}_{dyear['tahun'].max()}")
+    if not kinds:
+        st.info("Pilih minimal satu jenis beras.")
+        return
+    comparison = dyear[dyear["jenis_beras"].isin(kinds)]
+    d = comparison[comparison["provinsi"] == prov]
+    if d.empty:
+        st.info("Tidak ada data untuk pilihan ini.")
+        return
+    nat = national_retail(comparison)
+    pm = monthly_series(d, "avg_harga")
+    latest = pm.iloc[-1]
+    last = latest["periode"]
+    nat_match = nat.loc[nat["periode"] == last, "avg_harga"]
+    gap = latest["avg_harga"] - nat_match.iloc[0] if len(nat_match) else None
+    st.caption(period_caption(d) + " · Harga dalam Rp/kg")
+    c1,c2,c3 = st.columns(3)
+    with c1:
+        kpi("Harga rata-rata terbaru", rp(latest["avg_harga"]), pct_change(pm["avg_harga"], pm["periode"]), period_label(last))
+    with c2:
+        label = "Tidak ada pembanding" if gap is None else "Lebih mahal dari nasional" if gap>0 else "Lebih murah dari nasional" if gap<0 else "Sama dengan nasional"
+        kpi("Selisih vs nasional", ("+" if gap is not None and gap>0 else "")+rp(gap), note=label)
+    with c3:
+        kpi("Harga rata-rata terendah–tertinggi", f"{rp(pm['avg_harga'].min())} – {rp(pm['avg_harga'].max())}", note="Dalam periode terpilih", small=True)
+    fig = grouped_lines(d, "avg_harga", "jenis_beras", f"Perkembangan harga di {prov}")
+    plot_series(fig, nat, "avg_harga", "Rata-rata nasional (jenis terpilih)", "#FFFFFF", dash="dash")
+    st.plotly_chart(style_period_fig(fig, pd.concat([d["periode"],nat["periode"]])), use_container_width=True)
+    st.caption("Pembanding nasional: rata-rata sederhana antarprovinsi untuk jenis terpilih yang tersedia; bukan rata-rata tertimbang.")
+    st.markdown("##### Posisi harga dibandingkan provinsi lain")
+    opts = month_order(comparison)
+    month = st.selectbox("Periode perbandingan:", opts, index=len(opts)-1, key="prov_bulan")
+    vals = prov_values(comparison, kinds, month_map(comparison)[month]).dropna(subset=["nilai"])
+    if vals.empty:
+        st.info("Tidak ada data pada periode tersebut.")
+        return
+    vals["rank"] = vals["nilai"].rank(ascending=False, method="min").astype(int)
+    pos = vals[vals["provinsi"] == prov]
+    if not pos.empty:
+        insight(f"{month}: <b>{html.escape(str(prov))}</b> berada di peringkat <b>{pos.iloc[0]['rank']} dari {len(vals)}</b> provinsi termahal ({rp(pos.iloc[0]['nilai'])}/kg).")
+    else:
+        st.info(f"{prov} tidak memiliki data pada {month}.")
+    tr, tm = st.tabs(["Peringkat Provinsi", "Peta Indonesia"])
+    with tr:
+        rank_bars(vals,"provinsi","nilai",f"Peringkat harga provinsi · {month}","#718096",max(370,len(vals)*23),highlight=prov)
+    with tm:
+        st.caption("Provinsi terpilih ditandai garis putih; warna peta mengikuti harga pada periode pilihan.")
+        show_map(vals,"Rp/kg",highlight=prov,height=465)
+
+
+def market_single(df, prov):
+    markets = sorted(df["nama_pasar"].unique())
+    selected = st.selectbox("Pilih pasar:", markets, key=f"market_single_{prov}")
+    d = df[df["nama_pasar"]==selected]
+    if d.empty:
+        st.info("Tidak ada data pasar terpilih.")
+        return
+    last = d["periode"].max()
+    st.caption(f"{period_caption(d)} · Harga terakhir: {period_label(last)} · Rp/kg")
+    latest = d[d["periode"] == last].groupby("jenis_beras")["harga"].mean()
+    cols = st.columns(len(latest))
+    for col,(kind,value) in zip(cols, latest.items()):
+        hist = monthly_series(d[d["jenis_beras"]==kind],"harga")
         with col:
-            kpi(jenis, rp(val), pct_change(hist['harga'], hist['periode']))
+            kpi(kind,rp(value),pct_change(hist["harga"],hist["periode"]),note=period_label(last))
+    fig = grouped_lines(d,"harga","jenis_beras",f"Tren harga di {selected}")
+    st.plotly_chart(style_period_fig(fig,d["periode"]),use_container_width=True)
+    with st.expander("📋 Lihat dan unduh tabel data"):
+        tbl = d.pivot_table(index="periode_label",columns="jenis_beras",values="harga").reindex(month_order(d))
+        tbl.index.name="Periode"
+        csv_table(tbl.round(2),f"harga_{selected}.csv","market_single_download")
+    return selected
 
-    st.markdown("<br>", unsafe_allow_html=True)
 
-    mode = st.radio("Tampilan grafik:", ["📈 Garis (tren)", "📊 Batang (bandingkan)"], horizontal=True)
-    if mode.startswith("📈"):
-        fig = px.line(d, x='periode', y='harga', color='jenis_beras', markers=True,
-                      color_discrete_sequence=COLOR_PALETTE)
-    else:
-        fig = px.bar(d, x='periode', y='harga', color='jenis_beras', barmode='group',
-                     color_discrete_sequence=COLOR_PALETTE)
-    fig.update_layout(title=f"Harga di {selected_pasar} ({selected_prov})",
-                      xaxis_title="Bulan", yaxis_title="Rp/kg", legend_title=None)
-    fig.update_yaxes(range=[d['harga'].min() * 0.9, d['harga'].max() * 1.05])
-    st.plotly_chart(style_period_fig(fig), use_container_width=True)
+def market_compare(df, prov, colors, reference_market=None):
+    if df["nama_pasar"].nunique()<2:
+        st.info(f"Hanya satu pasar terdata di {prov} pada tahun pilihan. Perbandingan belum tersedia.")
+        return
+    kind = st.selectbox("Jenis beras:",sorted(df["jenis_beras"].unique()),key="cmp_jenis_pasar")
+    base = df[df["jenis_beras"]==kind]
+    markets = sorted(base["nama_pasar"].unique())
+    if len(markets)<2:
+        st.info("Hanya satu pasar memiliki data jenis beras ini.")
+        return
+    # Pilihan pasar berada di luar kedua tab visualisasi.
+    selected = st.multiselect("Pilih pasar yang ingin dibandingkan:", markets,
+                              default=([reference_market] + [m for m in markets if m != reference_market])[:5] if reference_market in markets else markets[:5],key=f"cmp_markets_{prov}_{kind}_{base['tahun'].min()}_{base['tahun'].max()}")
+    if not selected:
+        st.info("Pilih minimal satu pasar.")
+        return
+    d = base[base["nama_pasar"].isin(selected)]
+    tr, tt = st.tabs(["Peringkat Harga", "Tren Antar Pasar"])
+    with tr:
+        opts = month_order(d)
+        month = st.selectbox("Periode peringkat:",opts,index=len(opts)-1,key="cmp_bulan_pasar")
+        dm = d[d["periode_label"]==month].groupby("nama_pasar",as_index=False)["harga"].mean().sort_values("harga")
+        if not dm.empty:
+            lo,hi = dm.iloc[0],dm.iloc[-1]
+            c1,c2,c3=st.columns(3)
+            with c1:
+                kpi("Rata-rata pasar terpilih",rp(dm["harga"].mean()),note=f"{len(dm)} dari {len(selected)} pasar terpilih terdata")
+            with c2:
+                kpi("Pasar termahal",hi["nama_pasar"],note=f"{rp(hi['harga'])}/kg",small=True)
+            with c3:
+                kpi("Pasar termurah",lo["nama_pasar"],note=f"{rp(lo['harga'])}/kg",small=True)
+            if reference_market in dm["nama_pasar"].values and len(dm)>1:
+                reference_price = dm.loc[dm["nama_pasar"] == reference_market, "harga"].iloc[0]
+                diff = reference_price - dm["harga"].mean()
+                status = f"{rp(abs(diff))}/kg lebih mahal dari" if diff>0 else f"{rp(abs(diff))}/kg lebih murah dari" if diff<0 else "sama dengan"
+                st.caption(f"{reference_market}: {status} rata-rata pasar terpilih.")
+            if len(dm)<len(selected):
+                st.caption("Pasar tanpa data pada bulan ini tidak dimasukkan ke peringkat atau rata-rata.")
+            if len(dm)>1:
+                st.caption(f"Rentang harga antar pasar terpilih: {rp(hi['harga']-lo['harga'])}/kg.")
+            fig = go.Figure(go.Bar(x=dm["harga"],y=dm["nama_pasar"],orientation="h",
+                marker_color=[colors[m] for m in dm["nama_pasar"]],text=dm["harga"].map(rp),textposition="auto",
+                hovertemplate="%{y}<br>Rp%{x:,.0f}/kg<extra></extra>"))
+            fig.update_layout(title=f"Peringkat {kind} · {month}",xaxis_title="Harga (Rp/kg)")
+            fig=style_fig(fig,max(300,len(dm)*39),False)
+            fig.update_layout(hovermode="closest",margin=dict(l=10,r=35,t=50,b=30))
+            fig.update_xaxes(rangemode="tozero")
+            fig.update_yaxes(automargin=True,tickformat=None)
+            st.plotly_chart(fig,use_container_width=True)
+    with tt:
+        st.caption(period_caption(d)+f" · {len(selected)} pasar terpilih")
+        fig=grouped_lines(d,"harga","nama_pasar",f"Tren {kind} antar pasar di {prov}", colors=colors)
+        st.plotly_chart(style_period_fig(fig,d["periode"]),use_container_width=True)
+    with st.expander("📋 Lihat dan unduh matriks perbandingan"):
+        tbl=d.pivot_table(index="nama_pasar",columns="periode_label",values="harga").reindex(columns=month_order(d))
+        tbl.index.name="Pasar"
+        csv_table(tbl.round(2),f"perbandingan_pasar_{prov}.csv","market_cmp_download")
 
-    with st.expander("📋 Lihat & unduh tabel data"):
-        tbl = (d.pivot_table(index='periode_label', columns='jenis_beras', values='harga')
-                 .reindex(month_order(d)))
-        st.dataframe(tbl.style.format("{:,.0f}"), use_container_width=True)
-        st.download_button("⬇️ Unduh CSV", tbl.to_csv().encode("utf-8"),
-                           file_name=f"harga_{selected_pasar}.csv", mime="text/csv")
 
-    # ------------------------- PERBANDINGAN ANTAR PASAR -------------------------
-    st.markdown("<br>", unsafe_allow_html=True)
-    st.divider()
-    st.markdown(f"##### ⚖️ Perbandingan Antar Pasar di {selected_prov}")
-    st.markdown(
-        f'<p class="section-note">Bandingkan harga antar pasar dalam satu provinsi. '
-        f'Pasar yang sedang kamu pilih (<b>{selected_pasar}</b>) ditandai warna emas.</p>',
-        unsafe_allow_html=True,
-    )
-
-    daftar_pasar = sorted(df_mp['nama_pasar'].unique())
-    if len(daftar_pasar) < 2:
-        st.info(f"Saat ini hanya tersedia 1 pasar di {selected_prov}, sehingga perbandingan antar pasar belum dapat ditampilkan.")
-    else:
-        cp1, cp2 = st.columns(2)
-        with cp1:
-            jenis_cmp = st.selectbox(
-                "Jenis Beras (Perbandingan):",
-                sorted(df_mp['jenis_beras'].unique()),
-                key="cmp_jenis_pasar",
-            )
-        df_cmp_j = df_mp[df_mp['jenis_beras'] == jenis_cmp]
-        bulan_cmp_opts = month_order(df_cmp_j)
-        with cp2:
-            bulan_cmp = st.selectbox(
-                "Periode peringkat antar pasar:",
-                bulan_cmp_opts,
-                index=len(bulan_cmp_opts) - 1,
-                key="cmp_bulan_pasar",
-            )
-
-        # Data perbandingan pada bulan terpilih
-        dm_bulan = (
-            df_cmp_j[df_cmp_j['periode_label'] == bulan_cmp]
-            .groupby('nama_pasar', as_index=False)['harga']
-            .mean()
-            .sort_values('harga')
-        )
-
-        if not dm_bulan.empty:
-            pasar_termurah = dm_bulan.iloc[0]
-            pasar_termahal = dm_bulan.iloc[-1]
-            rata_prov_pasar = dm_bulan['harga'].mean()
-            selisih_pasar = pasar_termahal['harga'] - pasar_termurah['harga']
-
-            pk1, pk2, pk3 = st.columns(3)
-            with pk1:
-                kpi("Rata-rata Pasar Provinsi", rp(rata_prov_pasar), note=f"{len(dm_bulan)} pasar terdata")
-            with pk2:
-                kpi("Pasar Termahal", pasar_termahal['nama_pasar'],
-                    note=f"{rp(pasar_termahal['harga'])}/kg", small=True)
-            with pk3:
-                kpi("Pasar Termurah", pasar_termurah['nama_pasar'],
-                    note=f"{rp(pasar_termurah['harga'])}/kg (selisih {rp(selisih_pasar)})", small=True)
-
-            # Insight posisi pasar yang sedang dipilih
-            pos_sel = dm_bulan[dm_bulan['nama_pasar'] == selected_pasar]
-            if not pos_sel.empty:
-                harga_sel = pos_sel['harga'].iloc[0]
-                diff_avg = harga_sel - rata_prov_pasar
-                status_str = (
-                    f"<b>{rp(abs(diff_avg))}/kg lebih mahal</b> dari"
-                    if diff_avg > 0
-                    else (
-                        f"<b>{rp(abs(diff_avg))}/kg lebih murah</b> dari"
-                        if diff_avg < 0
-                        else "<b>sama dengan</b>"
-                    )
-                )
-                insight(
-                    f"Pada <b>{bulan_cmp}</b> untuk <b>{jenis_cmp}</b>, harga di "
-                    f"<b>{selected_pasar}</b> ({rp(harga_sel)}/kg) tercatat {status_str} "
-                    f"rata-rata pasar di {selected_prov}."
-                )
-
-            # Tab visualisasi: Peringkat per Bulan vs Tren Multi-Pasar
-            tab_rank, tab_trend = st.tabs(["📊 Peringkat Harga Bulan Ini", "📈 Tren Antar Pasar"])
-
-            with tab_rank:
-                bar_colors = [
-                    "#F6C445" if p == selected_pasar else "#4299E1"
-                    for p in dm_bulan['nama_pasar']
-                ]
-                fig_rank = go.Figure(go.Bar(
-                    x=dm_bulan['harga'],
-                    y=dm_bulan['nama_pasar'],
-                    orientation='h',
-                    marker_color=bar_colors,
-                    text=dm_bulan['harga'].map(lambda v: f"Rp {v:,.0f}"),
-                    textposition="outside",
-                    cliponaxis=False,
-                    hovertemplate="<b>%{y}</b><br>Rp %{x:,.0f}/kg<extra></extra>",
-                ))
-                fig_rank.update_layout(
-                    title=f"Perbandingan Harga {jenis_cmp} Antar Pasar ({bulan_cmp})",
-                    xaxis_title="Harga (Rp/kg)",
-                    yaxis_title=None,
-                )
-                fig_rank.update_xaxes(range=[dm_bulan['harga'].min() * 0.92, dm_bulan['harga'].max() * 1.08])
-                fig_rank = style_fig(fig_rank, max(350, len(dm_bulan) * 32), False)
-                fig_rank.update_layout(hovermode="closest", margin=dict(l=10, r=55, t=50, b=10))
-                fig_rank.update_yaxes(tickformat=None)
-                st.plotly_chart(fig_rank, use_container_width=True)
-
-            with tab_trend:
-                pasar_pilih = st.multiselect(
-                    "Pilih pasar yang ingin dibandingkan trennya:",
-                    sorted(df_cmp_j['nama_pasar'].unique()),
-                    default=sorted(df_cmp_j['nama_pasar'].unique())[:5],  # maksimal 5 default agar grafik tetap rapi
-                    key="cmp_multi_pasar",
-                )
-                if pasar_pilih:
-                    d_trend = df_cmp_j[df_cmp_j['nama_pasar'].isin(pasar_pilih)]
-                    fig_tr = px.line(
-                        d_trend,
-                        x='periode',
-                        y='harga',
-                        color='nama_pasar',
-                        markers=True,
-                        title=f"Tren Harga {jenis_cmp} Antar Pasar di {selected_prov}",
-                        labels={'periode': 'Periode', 'harga': 'Rp/kg', 'nama_pasar': 'Pasar'},
-                        color_discrete_sequence=COLOR_PALETTE,
-                    )
-                    fig_tr.update_yaxes(range=[d_trend['harga'].min() * 0.95, d_trend['harga'].max() * 1.03])
-                    st.plotly_chart(style_period_fig(fig_tr), use_container_width=True)
-                else:
-                    st.warning("Pilih minimal satu pasar untuk melihat grafik tren.")
-
-            with st.expander("📋 Lihat matriks perbandingan seluruh pasar & bulan"):
-                tbl_cmp = (
-                    df_cmp_j.pivot_table(index='nama_pasar', columns='periode_label', values='harga')
-                    .reindex(columns=bulan_cmp_opts)
-                )
-                st.dataframe(tbl_cmp.style.format("{:,.0f}", na_rep="-"), use_container_width=True)
-
-# -----------------------------------------------------------------------------
-# HALAMAN 4: PRICE GAP
-# -----------------------------------------------------------------------------
-elif menu == "gap":
-    st.subheader("🔍 Selisih Harga Provinsi vs Grosir Nasional")
-    st.markdown('<p class="section-note">Gap positif (merah) = harga provinsi LEBIH MAHAL dari grosir nasional. '
-                'Gap negatif (hijau) = LEBIH MURAH.</p>', unsafe_allow_html=True)
-
-    df_gap = with_period(safe_load("SELECT * FROM price_gap_summary ORDER BY tahun, bulan_num"))
-    df_gap = df_gap.dropna(subset=['gap_provinsi_grosir'])
-    if df_gap.empty:
-        st.warning("Belum ada data ritel dan grosir dengan periode yang cocok.")
-        st.stop()
-
-    tahun_gap_opts = sorted(df_gap['tahun'].unique().tolist())
-    st.caption("Tahun tersedia untuk perbandingan ritel dan grosir: " + ", ".join(map(str, tahun_gap_opts)))
-    tahun_gap = st.selectbox(
-        "Tahun selisih harga:", ["Semua tahun"] + tahun_gap_opts,
-        key="gap_year", format_func=str,
-    )
-    if tahun_gap != "Semua tahun":
-        df_gap = df_gap[df_gap['tahun'] == tahun_gap].copy()
-
-    c1, c2 = st.columns(2)
+def page_market():
+    st.subheader("🏪 Jelajah Pasar")
+    df=market_data()
+    if df.empty:
+        st.warning("Data pasar belum tersedia.")
+        return
+    c1,c2=st.columns(2)
     with c1:
-        selected_jenis = st.selectbox("Jenis Beras:", sorted(df_gap['jenis_beras'].unique()), key="gap_jenis")
-    d = df_gap[df_gap['jenis_beras'] == selected_jenis]
+        dyear=select_year(df,"Tahun:","market_year")
     with c2:
-        bulan_opts = month_order(d)
-        selected_bulan = st.selectbox("Periode peringkat:", bulan_opts, index=len(bulan_opts) - 1, key="gap_periode")
-    st.caption(f"Riwayat jenis beras terpilih: {bulan_opts[0]} – {bulan_opts[-1]} · "
-               f"{len(bulan_opts)} periode tersedia. Peringkat dan KPI mengikuti periode yang dipilih.")
+        prov=st.selectbox("Pilih provinsi:",sorted(dyear["provinsi"].unique()),key="market_prov")
+    d=dyear[dyear["provinsi"]==prov]
+    t1,t2=st.tabs(["Detail Pasar","Perbandingan Antar Pasar"])
+    # Warna tetap untuk satu pasar, di kedua grafik dan lintas filter tahun.
+    all_markets=sorted(df.loc[df["provinsi"]==prov,"nama_pasar"].unique())
+    market_palette=COLOR_PALETTE+["#22D3EE","#EC4899","#A3E635","#A78BFA","#FB7185","#2DD4BF","#CBD5E1","#F97316"]
+    colors={m:market_palette[i % len(market_palette)] for i,m in enumerate(all_markets)}
+    with t1:
+        reference_market=market_single(d,prov)
+    with t2:
+        market_compare(d,prov,colors,reference_market)
 
-    has_prov = 'provinsi' in d.columns
-    if has_prov:
-        dm = d[d['periode_label'] == selected_bulan].groupby('provinsi')['gap_provinsi_grosir'] \
-              .mean().reset_index().sort_values('gap_provinsi_grosir')
 
-        k1, k2, k3 = st.columns(3)
-        with k1:
-            kpi("Rata-rata Gap", rp(dm['gap_provinsi_grosir'].mean()), note=f"Bulan {selected_bulan}")
-        with k2:
-            top = dm.iloc[-1]
-            kpi("Paling Mahal vs Grosir", top['provinsi'],
-                note=f"{rp(top['gap_provinsi_grosir'])}/kg", small=True)
-        with k3:
-            low = dm.iloc[0]
-            kpi("Paling Murah vs Grosir", low['provinsi'],
-                note=f"{rp(low['gap_provinsi_grosir'])}/kg", small=True)
+def page_gap():
+    st.subheader("🔍 Selisih Harga Provinsi vs Grosir Nasional")
+    st.caption("Selisih = harga ritel provinsi − grosir nasional. Merah: positif; hijau: negatif. Perbandingan lintas sumber, bukan margin distribusi.")
+    df=optional_data(GAP_QUERY,"gap_provinsi_grosir")
+    if df.empty:
+        st.warning("Belum ada data ritel dan grosir dengan periode yang cocok.")
+        return
+    df=df.dropna(subset=["jenis_beras"])
+    if "provinsi" in df:
+        df=df.dropna(subset=["provinsi"])
+        df=df.groupby(["tahun","bulan_num","jenis_beras","provinsi"],as_index=False)["gap_provinsi_grosir"].mean()
+        df=with_period(df)
+    if df.empty:
+        st.info("Belum ada observasi selisih yang valid.")
+        return
+    c1,c2,c3=st.columns(3)
+    with c1:
+        dy=select_year(df,"Tahun:","gap_year")
+    with c2:
+        kind=st.selectbox("Jenis beras:",sorted(dy["jenis_beras"].unique()),key="gap_jenis")
+    d=dy[dy["jenis_beras"]==kind]
+    opts=month_order(d)
+    with c3:
+        month=st.selectbox("Periode peringkat:",opts,index=len(opts)-1,key="gap_periode")
+    st.caption(period_caption(d)+" · Peringkat dan KPI mengikuti periode pilihan.")
+    if "provinsi" in d:
+        dm=d[d["periode_label"]==month].groupby("provinsi",as_index=False)["gap_provinsi_grosir"].mean().sort_values("gap_provinsi_grosir")
+        if not dm.empty:
+            lo,hi=dm.iloc[0],dm.iloc[-1]
+            c1,c2,c3=st.columns(3)
+            with c1:
+                kpi("Rata-rata selisih (Rp/kg)",rp(dm["gap_provinsi_grosir"].mean()),note=f"{month} · {len(dm)} provinsi")
+            with c2:
+                kpi("Selisih tertinggi",hi["provinsi"],note=f"{rp(hi['gap_provinsi_grosir'])}/kg",small=True)
+            with c3:
+                kpi("Selisih terendah",lo["provinsi"],note=f"{rp(lo['gap_provinsi_grosir'])}/kg",small=True)
+            value=dm["gap_provinsi_grosir"]
+            dm["warna"]=value.map(lambda v:"Lebih mahal" if v>0 else "Lebih murah" if v<0 else "Sama")
+            fig=px.bar(dm,x="gap_provinsi_grosir",y="provinsi",orientation="h",color="warna",
+                       color_discrete_map={"Lebih mahal":"#F56565","Lebih murah":"#48BB78","Sama":"#718096"},
+                       title=f"Selisih per provinsi — {kind} ({month})",labels={"gap_provinsi_grosir":"Selisih (Rp/kg)","provinsi":""},
+                       category_orders={"provinsi":dm["provinsi"].tolist()})
+            fig.update_layout(legend_title=None)
+            fig=style_fig(fig,max(420,len(dm)*23))
+            fig.update_layout(hovermode="closest")
+            fig.update_xaxes(rangemode="tozero",zeroline=True,zerolinecolor="#A0AAB8")
+            fig.update_yaxes(automargin=True)
+            st.plotly_chart(fig,use_container_width=True)
+    with st.expander("📦 Lihat sebaran selisih sepanjang waktu (box plot)"):
+        st.caption("Kotak: 50% data di tengah. Garis tengah: median. Titik: observasi provinsi.")
+        fig=px.box(d,x="periode",y="gap_provinsi_grosir",points="all",labels={"periode":"Periode","gap_provinsi_grosir":"Selisih (Rp/kg)"},color_discrete_sequence=["#F6C445"])
+        fig.add_hline(y=0,line_dash="dash",line_color="#FFFFFF")
+        st.plotly_chart(style_period_fig(fig,d["periode"],500,False),use_container_width=True)
 
-        st.markdown("<br>", unsafe_allow_html=True)
-        dm['warna'] = dm['gap_provinsi_grosir'].apply(lambda v: "Lebih mahal" if v > 0 else "Lebih murah")
-        fig = px.bar(dm, x='gap_provinsi_grosir', y='provinsi', orientation='h', color='warna',
-                     color_discrete_map={"Lebih mahal": "#F56565", "Lebih murah": "#48BB78"},
-                     title=f"Gap Harga per Provinsi — {selected_jenis} ({selected_bulan})",
-                     labels={'gap_provinsi_grosir': 'Selisih (Rp/kg)', 'provinsi': ''})
-        fig.update_layout(legend_title=None, hovermode="closest")
-        st.plotly_chart(style_fig(fig, max(450, len(dm) * 22)), use_container_width=True)
 
-    with st.expander("📦 Lihat sebaran gap sepanjang waktu (box plot)"):
-        st.caption("Kotak = 50% provinsi di tengah. Garis tengah = median. Titik = tiap provinsi.")
-        fig_b = px.box(d, x='periode', y='gap_provinsi_grosir', points="all",
-                       labels={'periode': 'Periode', 'gap_provinsi_grosir': 'Selisih (Rp/kg)'},
-                       color_discrete_sequence=['#F6C445'])
-        fig_b.add_hline(y=0, line_dash="dash", line_color="#FFFFFF")
-        st.plotly_chart(style_period_fig(fig_b, 500, False), use_container_width=True)
-
-# -----------------------------------------------------------------------------
-# FOOTER (muncul di semua halaman)
-# -----------------------------------------------------------------------------
+# Navigasi tetap empat menu sesuai file asli. Footer tampil sekali di setiap menu.
+PAGES_RENDER={"home":page_home,"prov":page_province,"market":page_market,"gap":page_gap}
+PAGES_RENDER.get(menu,page_home)()
 source_footer()
