@@ -1181,12 +1181,13 @@ def page_province():
         insight(f"{month}: <b>{html.escape(str(prov))}</b> berada di peringkat <b>{pos.iloc[0]['rank']} dari {len(vals)}</b> provinsi termahal ({rp(pos.iloc[0]['nilai'])}/kg).")
     else:
         st.info(f"{prov} tidak memiliki data pada {month}.")
-    tr, tm = st.tabs(["Peringkat Provinsi", "Peta Indonesia"])
-    with tr:
-        rank_bars(vals,"provinsi","nilai",f"Peringkat harga provinsi · {month}","#718096",max(370,len(vals)*23),highlight=prov)
-    with tm:
+    col_map, col_rank = st.columns([3, 2])
+    height = max(465, len(vals)*23)
+    with col_map:
         st.caption("Provinsi terpilih ditandai garis putih; warna peta mengikuti harga pada periode pilihan.")
-        show_map(vals,"Rp/kg",highlight=prov,height=465)
+        show_map(vals,"Rp/kg",highlight=prov,height=height)
+    with col_rank:
+        rank_bars(vals,"provinsi","nilai",f"Peringkat harga provinsi · {month}","#718096",height,highlight=prov)
 
 
 def market_single(df, prov):
