@@ -75,17 +75,16 @@ st.markdown("""
         border: 1px solid #2D3748;
         border-left: 4px solid #F6C445;
         border-radius: 12px;
-        padding: 14px 12px;
+        padding: 16px 20px;
         box-shadow: 0 4px 10px rgba(0,0,0,.35);
-        box-sizing: border-box;
-        height: 174px;
-        display: flex; flex-direction: column; justify-content: space-between;
+        height: 100%;
+        min-height: 118px;
     }
-    .metric-label { font-size: .68rem; color: #A0AAB8; font-weight: 600;
+    .metric-label { font-size: .75rem; color: #A0AAB8; font-weight: 600;
                     text-transform: uppercase; letter-spacing: .05em; }
-    .metric-value { font-size: clamp(1rem, 1.75vw, 1.55rem); font-weight: 700; color: #FFF; margin-top: 4px; line-height: 1.25; overflow-wrap: normal; }
-    .metric-value.small { font-size: clamp(.88rem, 1.35vw, 1.12rem); line-height: 1.3; padding: 2px 0; overflow-wrap: anywhere; }
-    .metric-sub   { font-size: .73rem; margin-top: 3px; line-height: 1.35; overflow-wrap: anywhere; }
+    .metric-value { font-size: 1.7rem; font-weight: 700; color: #FFF; margin-top: 4px; }
+    .metric-value.small { font-size: 1.15rem; line-height: 1.5; padding: 4px 0; }
+    .metric-sub   { font-size: .8rem; margin-top: 2px; }
     .up   { color: #FC8181; }
     .down { color: #68D391; }
     .flat { color: #A0AAB8; }
@@ -172,7 +171,7 @@ st.markdown("""
         padding:6px 8px; background:rgba(255,255,255,.65); border-radius:7px; }
     .side-card a.source-link:hover { background:white; }
     .side-card a.source-link span { text-align:right; }
-    @media(max-width: 760px) { .metric-card {height:auto; min-height:125px;}
+    @media(max-width: 760px) {
        .block-container {padding-left:1rem;padding-right:1rem;} }
 
     .side-card a.pill {
@@ -755,13 +754,12 @@ def fallback_map(dfv, label, fmt, scale, midpoint, highlight, height):
 def show_map(dfv, label, fmt=",.0f", scale=PRICE_SCALE, midpoint=None, highlight=None, height=520):
     sk = "prov" if highlight else "home"          # supaya key widget tidak bentrok
 
-    c1, c2, c3 = st.columns([2, 1, 1])
+    c1, c2 = st.columns([2, 1])
     with c1:
         pilih = st.selectbox("Gaya warna peta:", ["🌈 Gradasi", "🎯 Kategori"], key=f"{sk}_map_style")
     with c2:
-        three_d = True
-    with c3:
         names = st.toggle("Nama provinsi", value=False, key=f"{sk}_map_names")
+    three_d = True
     style = "kategori" if pilih.startswith("🎯") else "gradasi"
 
     if pdk is None:
@@ -1034,7 +1032,7 @@ def home_prices(df_prov, df_grosir):
         st.info("Data untuk perbandingan bulan sebelumnya belum tersedia." if is_change else "Data tidak tersedia untuk pilihan ini.")
         return
     if is_change:
-        st.caption("Merah = kenaikan, hijau = penurunan. Dalam mode 3D, tinggi menunjukkan besarnya perubahan, bukan arahnya.")
+        st.caption("Merah = kenaikan, hijau = penurunan. Pada peta 3D, tinggi menunjukkan besarnya perubahan, bukan arahnya.")
         show_map(vals, "Perubahan (%)", fmt="+.2f", scale=CHANGE_SCALE, midpoint=0, height=465)
     else:
         show_map(vals, "Rp/kg", height=465)
@@ -1066,42 +1064,40 @@ def home_production():
         kpi("Produksi tertinggi", period_label(high["periode"]), note=f"{fmt_number(high['produksi_ton'])} ton", small=True)
     with c3:
         kpi("Produksi terendah", period_label(low["periode"]), note=f"{fmt_number(low['produksi_ton'])} ton", small=True)
-    fig = go.Figure(go.Bar(x=d["periode"], y=d["produksi_ton"], width=18*86400000,
-                          marker_color="#48BB78", name="Produksi (ton)",
-                          customdata=d["periode_label"], hovertemplate="%{customdata}<br>%{y:,.0f} ton<extra></extra>"))
-    fig.update_layout(title="Produksi beras nasional bulanan", yaxis_title="Produksi (ton)")
-    fig.update_yaxes(rangemode="tozero")
-    fig = style_period_fig(fig, d["periode"], 380, False)
-    # Bar membutuhkan ruang setengah lebar di kedua ujung; tick tetap bulan data.
-    fig.update_xaxes(range=[d["periode"].min()-pd.Timedelta(days=12), d["periode"].max()+pd.Timedelta(days=12)])
-    st.plotly_chart(fig, use_container_width=True)
-    st.markdown("##### 📊 Produksi beras vs harga pasar")
+    # Satu grafik untuk seluruh produksi dan harga yang cocok per bulan.
+    # Left join menjaga data produksi meskipun harga belum tersedia.
     market = market_data()
-    if market.empty:
-        st.info("Data harga pasar belum tersedia untuk dibandingkan.")
-        return
-    med = market[market["jenis_beras"].str.contains("medium", case=False, na=False)]
-    if med.empty:
-        st.info("Kategori Beras Medium tidak ditemukan.")
-        return
-    # Satu pasar pada satu bulan mendapat satu bobot, termasuk nama pasar yang sama di provinsi berbeda.
-    med = med.groupby(["periode", "provinsi", "nama_pasar"], as_index=False)["harga"].mean()
-    harga = med.groupby("periode", as_index=False).agg(harga_pasar_rata=("harga", "mean"), jumlah_pasar=("harga", "count"))
-    matched = d.merge(harga, on="periode", how="inner").sort_values("periode")
-    if matched.empty:
-        st.info("Belum ada periode produksi dan harga pasar yang cocok.")
-        return
-    st.caption(f"{period_caption(matched)} · Beras Medium (SP2KP), rata-rata sederhana antar pasar terdata; cakupan pasar dapat berubah.")
-    fig = go.Figure(go.Bar(x=matched["periode"], y=matched["produksi_ton"], width=18*86400000,
-                           name="Produksi (ton)", marker_color="#48BB78", opacity=.65,
-                           customdata=matched["periode_label"], hovertemplate="%{customdata}<br>%{y:,.0f} ton<extra>Produksi</extra>"))
-    plot_series(fig, matched, "harga_pasar_rata", "Harga Medium (Rp/kg)", "#F6C445", axis="y2")
-    fig.update_layout(title="Perbandingan produksi dan harga Beras Medium", yaxis=dict(title="Produksi (ton)", rangemode="tozero"),
-                      yaxis2=dict(title="Harga (Rp/kg)", overlaying="y", side="right", showgrid=False, tickformat=","),
-                      hovermode="x unified")
-    fig = style_period_fig(fig, matched["periode"], 425)
-    fig.update_layout(margin=dict(l=15,r=65,t=50,b=85))
-    fig.update_xaxes(range=[matched["periode"].min()-pd.Timedelta(days=12),matched["periode"].max()+pd.Timedelta(days=12)])
+    harga = pd.DataFrame({"periode": pd.Series(dtype="datetime64[ns]"),
+                          "harga_pasar_rata": pd.Series(dtype=float),
+                          "jumlah_pasar": pd.Series(dtype=int)})
+    if not market.empty:
+        med = market[market["jenis_beras"].str.contains("medium", case=False, na=False)]
+        if not med.empty:
+            # Satu pasar pada satu bulan mendapat satu bobot.
+            med = med.groupby(["periode", "provinsi", "nama_pasar"], as_index=False)["harga"].mean()
+            harga = med.groupby("periode", as_index=False).agg(
+                harga_pasar_rata=("harga", "mean"), jumlah_pasar=("harga", "count"))
+    combined = d.merge(harga, on="periode", how="left").sort_values("periode")
+    matched = combined.dropna(subset=["produksi_ton", "harga_pasar_rata"])
+    st.caption("Batang: produksi nasional (BDSP). Garis: rata-rata sederhana harga Beras Medium "
+               "antar pasar terdata (SP2KP), dengan cakupan pasar yang dapat berubah. "
+               f"{len(matched)} bulan memiliki kedua data.")
+    fig = go.Figure(go.Bar(x=combined["periode"], y=combined["produksi_ton"], width=18*86400000,
+                           name="Produksi (ton)", marker_color="#48BB78", opacity=.75,
+                           customdata=combined["periode_label"],
+                           hovertemplate="%{customdata}<br>%{y:,.0f} ton<extra>Produksi</extra>"))
+    if not matched.empty:
+        plot_series(fig, combined, "harga_pasar_rata", "Harga Medium (Rp/kg)", "#F6C445", axis="y2")
+        fig.update_layout(yaxis2=dict(title="Harga (Rp/kg)", overlaying="y", side="right",
+                                      showgrid=False, tickformat=","))
+    else:
+        st.info("Belum ada harga Beras Medium pada periode produksi yang dipilih. Grafik tetap menampilkan produksi.")
+    fig.update_layout(title="Produksi beras nasional vs harga pasar Medium",
+                      yaxis=dict(title="Produksi (ton)", rangemode="tozero"), hovermode="x unified")
+    fig = style_period_fig(fig, combined["periode"], 445)
+    fig.update_layout(margin=dict(l=15, r=65 if not matched.empty else 15, t=50, b=85))
+    fig.update_xaxes(range=[combined["periode"].min()-pd.Timedelta(days=12),
+                            combined["periode"].max()+pd.Timedelta(days=12)])
     st.plotly_chart(fig, use_container_width=True)
     n = len(matched)
     if n >= 3 and matched["produksi_ton"].nunique()>1 and matched["harga_pasar_rata"].nunique()>1:
@@ -1112,13 +1108,15 @@ def home_production():
     else:
         st.caption("Korelasi tidak ditampilkan: perlu minimal tiga pasangan bulan dan variasi pada kedua variabel.")
     with st.expander("📋 Lihat dan unduh data produksi & harga"):
-        table = matched.set_index("periode_label")[["produksi_ton", "harga_pasar_rata", "jumlah_pasar"]].rename(columns={"produksi_ton":"Produksi (ton)","harga_pasar_rata":"Harga Medium (Rp/kg)","jumlah_pasar":"Jumlah pasar"})
+        table = combined.set_index("periode_label")[["produksi_ton", "harga_pasar_rata", "jumlah_pasar"]].rename(
+            columns={"produksi_ton":"Produksi (ton)","harga_pasar_rata":"Harga Medium (Rp/kg)","jumlah_pasar":"Jumlah pasar"})
         table.index.name = "Periode"
+        st.caption("Harga yang belum tersedia dibiarkan kosong, bukan nol.")
         csv_table(table.round(2), "produksi_vs_harga.csv", "prod_cmp_download")
-        st.caption("Data produksi seluruh bulan pada tahun pilihan, termasuk yang tidak memiliki pasangan harga.")
         table_prod = d.set_index("periode_label")[["produksi_ton"]].rename(columns={"produksi_ton":"Produksi (ton)"})
         table_prod.index.name = "Periode"
-        csv_table(table_prod, "produksi_beras.csv", "prod_download")
+        st.download_button("⬇️ Unduh CSV produksi saja", table_prod.to_csv().encode("utf-8-sig"),
+                           file_name="produksi_beras.csv", mime="text/csv", key="prod_download")
 
 
 def page_home():
