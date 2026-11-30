@@ -813,6 +813,7 @@ PAGES = [
     ("prov",   "Analisis Provinsi",  ":material/map:"),
     ("market", "Jelajah Pasar",      ":material/storefront:"),
     ("gap",    "Selisih Harga",      ":material/compare_arrows:"),
+    ("bencana", "Beras vs Bencana", ":material/warning:"),
 ]
 
 if "page" not in st.session_state:
@@ -1351,7 +1352,157 @@ def page_gap():
         st.plotly_chart(style_period_fig(fig,d["periode"],500,False),use_container_width=True)
 
 
-# Navigasi tetap empat menu sesuai file asli. Footer tampil sekali di setiap menu.
-PAGES_RENDER={"home":page_home,"prov":page_province,"market":page_market,"gap":page_gap}
+# -----------------------------------------------------------------------------
+# 6. HALAMAN 5: BERAS VS BENCANA (database kelompok lain)
+# -----------------------------------------------------------------------------
+BENCANA_PATH = "databases/bencana.duckdb"
+
+
+@st.cache_data(ttl=600, show_spinner="Memuat data bencana...")
+def load_bencana(path, modified):
+    # modified dipakai sebagai bagian cache key agar perubahan file terbaca.
+    conn = duckdb.connect(path, read_only=True)
+    try:
+        return conn.execute('''
+            SELECT b.bulan AS periode, p.provinsi, j.jenis_bencana,
+                   f.jumlah_kejadian
+            FROM main.fact_bencana f
+            JOIN main.dim_bulan b ON f.bulan = b.bulan
+            JOIN main.dim_provinsi p ON f.provinsi_id = p.provinsi_id
+            JOIN main.dim_jenis_bencana j ON f.jenis_bencana_id = j.jenis_bencana_id
+            ORDER BY b.bulan, p.provinsi, j.jenis_bencana
+        ''').df()
+    finally:
+        conn.close()
+
+
+def disaster_pairs(events, prices):
+    """Agregasi pada granularitas provinsi-bulan sebelum join satu-ke-satu."""
+    e = events.groupby(["prov_key", "periode"], as_index=False).agg(
+        provinsi=("provinsi", "first"), kejadian=("jumlah_kejadian", "sum"))
+    # Satu harga per pasar per bulan, lalu bobot sama untuk setiap pasar.
+    p = prices.groupby(["prov_key", "periode", "nama_pasar"], as_index=False)["harga"].mean()
+    p = p.groupby(["prov_key", "periode"], as_index=False).agg(
+        harga=("harga", "mean"), jumlah_pasar=("nama_pasar", "nunique"))
+    paired = e.merge(p, on=["prov_key", "periode"], how="inner", validate="one_to_one")
+    return e, paired.sort_values(["periode", "provinsi"])
+
+
+def page_bencana():
+    st.subheader("🌧️ Beras vs Bencana")
+    st.caption("Analisis keterkaitan jumlah kejadian bencana tercatat dengan harga beras pasar (SP2KP).")
+    if not os.path.isfile(BENCANA_PATH):
+        st.warning(f"Database belum ditemukan: {BENCANA_PATH}. Pastikan file sudah tersedia di folder databases.")
+        return
+    try:
+        ev = load_bencana(BENCANA_PATH, os.stat(BENCANA_PATH).st_mtime_ns).copy()
+    except Exception:
+        LOGGER.exception("Gagal membaca database bencana")
+        st.error("Database bencana tidak dapat dibaca. Periksa nama tabel dan kolomnya.")
+        return
+    ev["periode"] = pd.to_datetime(ev["periode"], errors="coerce").dt.to_period("M").dt.to_timestamp()
+    ev["jumlah_kejadian"] = pd.to_numeric(ev["jumlah_kejadian"], errors="coerce")
+    ev = ev.dropna(subset=["periode", "jumlah_kejadian", "provinsi", "jenis_bencana"])
+    ev = ev[ev["jumlah_kejadian"].ge(0) & ev["jumlah_kejadian"].lt(float("inf"))].copy()
+    ev["prov_key"] = ev["provinsi"].map(key_of)
+    ev = ev[ev["prov_key"].ne("")]
+    if ev.empty:
+        st.info("Belum ada catatan bencana yang valid.")
+        return
+    ev["tahun"] = ev["periode"].dt.year
+    prices = market_data()
+    if prices.empty:
+        st.warning("Data harga pasar belum tersedia untuk dibandingkan.")
+        return
+    prices = prices.copy()
+    prices["prov_key"] = prices["provinsi"].map(key_of)
+    prices = prices[prices["prov_key"].ne("")]
+    years = sorted(set(ev["tahun"]) & set(prices["tahun"]))
+    if not years:
+        st.info("Tidak ada tahun yang beririsan antara database bencana dan harga pasar.")
+        return
+    c1,c2,c3,c4 = st.columns([1,2,2,2])
+    with c1:
+        year = st.selectbox("Tahun:", years, index=len(years)-1, key="disaster_year")
+    ey = ev[ev["tahun"] == year]
+    py = prices[prices["tahun"] == year]
+    provinces = ey.drop_duplicates("prov_key").set_index("prov_key")["provinsi"].to_dict()
+    with c2:
+        province = st.selectbox("Provinsi:", [""] + sorted(provinces, key=lambda k: provinces[k]),
+                                format_func=lambda k: provinces[k] if k else "Semua provinsi", key="disaster_province")
+    with c3:
+        kinds = sorted(ey["jenis_bencana"].unique())
+        disaster = st.selectbox("Jenis bencana:", ["Semua jenis"] + kinds, key="disaster_kind")
+    with c4:
+        rice_kinds = sorted(py["jenis_beras"].unique())
+        medium = next((i for i,k in enumerate(rice_kinds) if str(k).strip().casefold() == "beras medium"), 0)
+        rice = st.selectbox("Jenis beras:", rice_kinds, index=medium, key="disaster_rice")
+    e = ey if disaster == "Semua jenis" else ey[ey["jenis_bencana"] == disaster]
+    p = py[py["jenis_beras"] == rice]
+    if province:
+        e = e[e["prov_key"] == province]
+        p = p[p["prov_key"] == province]
+    if e.empty:
+        st.info("Tidak ada catatan bencana pada pilihan ini; bukan berarti tidak terjadi bencana.")
+        return
+    recorded, matched = disaster_pairs(e, p)
+    c1,c2,c3,c4 = st.columns(4)
+    with c1:
+        kpi("Kejadian tercatat", fmt_number(recorded["kejadian"].sum()), note=f"{year} · semua catatan sesuai filter")
+    with c2:
+        kpi("Provinsi tercatat", fmt_number(recorded["prov_key"].nunique()), note="Sesuai filter bencana")
+    with c3:
+        kpi("Pasangan data cocok", f"{len(matched)}/{len(recorded)}", note="Pasangan provinsi–bulan")
+    with c4:
+        kpi("Rata-rata harga cocok", rp(matched["harga"].mean()) if not matched.empty else "—", note="Rp/kg · bobot sama per pasangan")
+    if matched.empty:
+        st.info("Belum ada pasangan provinsi dan bulan yang cocok untuk jenis beras ini. Coba filter lainnya.")
+        return
+    st.caption("Grafik perbandingan hanya memakai pasangan provinsi–bulan yang memiliki kedua data. Catatan yang hilang tidak dianggap nol; cakupan provinsi dapat berubah tiap bulan.")
+    monthly = matched.groupby("periode", as_index=False).agg(kejadian=("kejadian", "sum"),
+                harga=("harga", "mean"), provinsi_terdata=("prov_key", "nunique"))
+    timeline = pd.date_range(monthly["periode"].min(), monthly["periode"].max(), freq="MS")
+    monthly = monthly.set_index("periode").reindex(timeline).rename_axis("periode").reset_index()
+    fig = go.Figure()
+    fig.add_trace(go.Bar(x=monthly["periode"], y=monthly["kejadian"], name="Kejadian bencana",
+                        marker_color="#F56565", opacity=.8, width=20*86400000,
+                        customdata=monthly["provinsi_terdata"],
+                        hovertemplate="%{y:,.0f} kejadian<br>%{customdata:.0f} provinsi cocok<extra></extra>"))
+    fig.add_trace(go.Scatter(x=monthly["periode"], y=monthly["harga"], name=f"Harga {rice}",
+                             mode="lines+markers", line=dict(color="#F6C445", width=3), yaxis="y2",
+                             connectgaps=False, hovertemplate="Rp%{y:,.0f}/kg<extra></extra>"))
+    fig.update_layout(title="Tren kejadian bencana dan harga beras", yaxis=dict(title="Jumlah kejadian", rangemode="tozero"),
+                      yaxis2=dict(title="Harga (Rp/kg)", overlaying="y", side="right", showgrid=False))
+    fig = style_period_fig(fig, monthly["periode"], height=465)
+    fig.update_layout(margin=dict(l=15,r=75,t=55,b=85))
+    fig.update_yaxes(showgrid=False, selector=dict(overlaying="y"))
+    fig.update_xaxes(range=[timeline[0]-pd.Timedelta(days=16),timeline[-1]+pd.Timedelta(days=16)])
+    st.plotly_chart(fig, use_container_width=True)
+    st.markdown("##### Keterkaitan jumlah kejadian dan harga")
+    scatter = px.scatter(matched, x="kejadian", y="harga", hover_name="provinsi",
+                         hover_data={"periode": "|%b %Y", "jumlah_pasar": True},
+                         labels={"kejadian":"Jumlah kejadian", "harga":"Harga (Rp/kg)", "periode":"Periode", "jumlah_pasar":"Pasar terdata"},
+                         color_discrete_sequence=["#F6C445"], title="Sebaran harga dan bencana per provinsi–bulan")
+    scatter.update_traces(marker=dict(size=9, opacity=.7))
+    scatter = style_fig(scatter, 380, False)
+    scatter.update_layout(hovermode="closest")
+    scatter.update_xaxes(rangemode="tozero")
+    st.plotly_chart(scatter, use_container_width=True)
+    if len(matched) >= 3 and matched["kejadian"].nunique() > 1 and matched["harga"].nunique() > 1:
+        r = matched["kejadian"].corr(matched["harga"])
+        if pd.notna(r):
+            direction = "positif" if r > 0 else "negatif" if r < 0 else "nol"
+            insight(f"Korelasi Pearson: <b>{fmt_number(r, 3)}</b> ({direction}; {len(matched)} pasangan provinsi–bulan). Ini hubungan deskriptif, bukan bukti bahwa bencana menyebabkan perubahan harga. Perbedaan harga antarwilayah, musim, dan faktor lain belum dikendalikan.")
+    else:
+        st.caption("Korelasi tidak ditampilkan: diperlukan minimal tiga pasangan dan variasi pada kedua variabel.")
+    with st.expander("📋 Lihat dan unduh data hasil pencocokan"):
+        table = matched.assign(periode=matched["periode"].dt.strftime("%Y-%m"))[["provinsi","periode","kejadian","harga","jumlah_pasar"]]
+        table = table.rename(columns={"provinsi":"Provinsi","periode":"Periode","kejadian":"Jumlah kejadian","harga":"Harga rata-rata (Rp/kg)","jumlah_pasar":"Jumlah pasar"})
+        csv_table(table.round(2).reset_index(drop=True), f"beras_bencana_{year}.csv", "disaster_download")
+    st.caption("Sumber khusus menu: SP2KP (harga pasar) dan bencana.duckdb (dataset kelompok lain; sumber primer dan kelengkapan pencatatan belum terverifikasi).")
+
+
+# Navigasi lima menu. Footer tampil sekali di setiap menu.
+PAGES_RENDER={"home":page_home,"prov":page_province,"market":page_market,"gap":page_gap,"bencana":page_bencana}
 PAGES_RENDER.get(menu,page_home)()
 source_footer()
