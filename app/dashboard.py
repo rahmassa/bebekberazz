@@ -228,6 +228,15 @@ def style_fig(fig, height=400, legend_bottom=True):
         fig.update_layout(legend=dict(orientation="h", y=-0.2, x=0, title=None))
     fig.update_xaxes(showgrid=False)
     fig.update_yaxes(gridcolor="#2D3748", tickformat=",")
+
+    # Format seluruh sumbu harga tanpa desimal
+    for axis in (*fig.select_xaxes(), *fig.select_yaxes()):
+        title = axis.title.text or ""
+        if "rp/kg" in title.lower():
+            axis.update(
+                tickformat=",.0f",
+                hoverformat=",.0f"
+            )
     return fig
 
 
@@ -424,7 +433,20 @@ def period_caption(d):
 
 
 def csv_table(tbl, filename, key):
-    st.dataframe(tbl, use_container_width=True)
+    price_cols = [
+        c for c in tbl.columns
+        if "rp/kg" in str(c).lower()
+        or (
+            key in ("market_single_download", "market_cmp_download")
+            and pd.api.types.is_numeric_dtype(tbl[c])
+        )
+    ]
+
+    display = tbl.style.format(
+        {c: lambda v: fmt_number(v, 0) for c in price_cols}
+    ) if price_cols else tbl
+
+    st.dataframe(display, use_container_width=True)
     st.download_button("⬇️ Unduh CSV", tbl.to_csv().encode("utf-8-sig"), file_name=filename,
                        mime="text/csv", key=key)
 
@@ -949,7 +971,7 @@ def rank_bars(d, name, value, title, color, height=360, highlight=None, unit="Rp
     fig = go.Figure(go.Bar(x=d[value], y=d[name], orientation="h", marker_color=colors,
                           text=[fmt_number(x, 1 if unit == "%" else 0) for x in d[value]],
                           textposition="auto", cliponaxis=False,
-                          hovertemplate=f"%{{y}}<br>%{{x:,.1f}} {unit}<extra></extra>"))
+                          hovertemplate=f"%{{y}}<br>%{{x:,.{1 if unit == '%' else 0}f}} {unit}<extra></extra>"))
     fig.update_layout(title=title, xaxis_title=unit, yaxis_title=None)
     fig = style_fig(fig, height, False)
     fig.update_layout(hovermode="closest", margin=dict(l=10, r=45, t=50, b=30))
@@ -1476,17 +1498,23 @@ def page_bencana():
     fig = style_period_fig(fig, monthly["periode"], height=465)
     fig.update_layout(margin=dict(l=15,r=75,t=55,b=85))
     fig.update_yaxes(showgrid=False, selector=dict(overlaying="y"))
+    fig.update_layout(
+        yaxis2=dict(tickformat=",.0f", hoverformat=",.0f"),
+        separators=",."
+    )
     fig.update_xaxes(range=[timeline[0]-pd.Timedelta(days=16),timeline[-1]+pd.Timedelta(days=16)])
     st.plotly_chart(fig, use_container_width=True)
     st.markdown("##### Keterkaitan jumlah kejadian dan harga")
     scatter = px.scatter(matched, x="kejadian", y="harga", hover_name="provinsi",
-                         hover_data={"periode": "|%b %Y", "jumlah_pasar": True},
+                         hover_data={"periode": "|%b %Y", "jumlah_pasar": True, "harga": ":,.0f"},
                          labels={"kejadian":"Jumlah kejadian", "harga":"Harga (Rp/kg)", "periode":"Periode", "jumlah_pasar":"Pasar terdata"},
                          color_discrete_sequence=["#F6C445"], title="Sebaran harga dan bencana per provinsi–bulan")
     scatter.update_traces(marker=dict(size=9, opacity=.7))
     scatter = style_fig(scatter, 380, False)
     scatter.update_layout(hovermode="closest")
     scatter.update_xaxes(rangemode="tozero")
+    scatter.update_yaxes(tickformat=",.0f", hoverformat=",.0f")
+    scatter.update_layout(separators=",.")
     st.plotly_chart(scatter, use_container_width=True)
     if len(matched) >= 3 and matched["kejadian"].nunique() > 1 and matched["harga"].nunique() > 1:
         r = matched["kejadian"].corr(matched["harga"])
