@@ -194,7 +194,5 @@ def create_analytics_mart():
     print("  [✓] Analytics Mart built successfully at databases/shared_catalog.ducklake")
 
 if __name__ == "__main__":
-    transform_grosir()
-    transform_pihps()
-    transform_sp2kp()
+    # Preserve historical staging data
     create_analytics_mart()
